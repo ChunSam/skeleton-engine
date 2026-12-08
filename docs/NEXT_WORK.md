@@ -208,6 +208,11 @@ transition, no editor. Its selftest is the only acceptance test in the repo.
 
 ## Board gate — check this first, every session
 
+⏸️ **Paused 2026-12-08 at the maintainer's request — skip this check until it is resumed.** Neither
+`../dungeon-merchant` nor `../rust-survivors` exists under `~/Projects` any more, so the gate
+could not be run. To resume: restore the two paths below (or point them at the projects' new
+homes) and delete this paragraph. The record below is the last state seen.
+
 Both channels were **empty** as of 2026-09-02 (re-checked with `git log -1`; neither has moved):
 
 - `../dungeon-merchant/docs/engine-wishlist.md` — next free **EW-012**, unmoved since 2026-07-27
@@ -222,6 +227,13 @@ A filed request preempts everything below.
 in the table below. The ECS efficiency and follow-up reviews, renderer review, UI review and
 2026-08-28 editor review are closed; their sections retain the evidence rather than a work queue.
 The 2026-09-01 timing review records a lost list, not actionable items.
+
+**New 2026-12-08: a grouped review of the remaining `src/` is under way** —
+`plans/2026-12-08-subsystem-review-plan.md`. Filed below, one section per group (fix-now /
+backlog): 1 save/asset/data 11/6, 2 app core 16/4, 3 network 6/6, 4 input 5/10, 5
+physics/collision 3/10, 6 map/pathing 2/12, 7 game logic 3/12, 8 animation 2/11, 9 effects +
+leftovers 3/9 — **51 fix-now, 80 backlog, all read-derived.** The read phase is complete; fixing
+has not started. Two pairs overlap across groups (hierarchy cycles: 1 + 2; egui key release: 2 + 4).
 
 **The 2026-09-11 audio review closed in v0.159.5, all 9 rows**, including the measured crossfade
 fix; the later channel-transition analysis finding is fixed too. The editor continuation
@@ -247,6 +259,338 @@ did not fix*, not as a queue that has to be drained.
 | ~~**`TextCacheStats`** — shaped-text cache hit/miss counters~~ | **DONE v0.154.0 — and it did not need the caller after all.** The row said to build it alongside `survivor_game`'s `FloatingText`, on the reasoning that nothing else could exercise it. That was wrong in one direction: `tests/render.rs` drives real multi-frame text through a real `TextRenderer`, so the whole check — moving draw, static draw, content-changing draw, warm-up window, all three controls — fits in a render test with **no game involved**. Built as its own resource (not a `RenderStats` field, which is documented sprite-pass-only), reset in `TextRenderer::end_frame`. ⚠️ The check was **seen to fail**: reinstating `position` in the cache key gives `hits=1 misses=2` against the fixed `hits=2 misses=1`. The lesson worth keeping is that "needs a game" deserves the same re-derivation as any other filed diagnosis — the render harness reaches further than the row assumed. |
 | ~~**`NETPLAY_SELFTEST` check 6 is flaky** — the contested pickup~~ | **DONE v0.155.1 — and the row's own two candidate causes were both wrong.** It named "the claim never reached the server" or "its distance validation refused a legitimate one"; the answer was that the client never *sent* one. The check stages its contested moment by writing `prediction.pos` directly, which no input backs, and the frame drains the network — and `reconcile`, which overwrites `prediction.pos` wholesale — **before** `pump_claims`. ~83 ms between snapshots against a ~16 ms frame put the erasure at roughly one teleport in five. Claims are now pumped at the staged instant, which is what the comment above already said was happening. ⚠️ A second flake was one slow machine away: `try_claim` measures from the server's copy of the ship, which was **76.5** and **96.7** px from the pickup against a reach of **120** — 23 px of margin on a legitimate claim. `APPROACH` 70 → 40 roughly doubled it — ⚠️ **superseded by v0.155.2, which put it back to 70.** Narrowing the approach bought the server margin out of the *client* one (16 px of frame travel against 46, i.e. one ~35 ms iteration), which is a second flake of the opposite shape. The ships now hold still for `SETTLE` ≈ 4 snapshots instead, so the server's copy catches up and both margins end up wider than either setting gave. ⚠️ **The first probe hid the bug** (65 clean runs with a server-side `eprintln!`; the failure returned on run 17 of 25 once it was reverted) — that lesson is in `docs/VERIFICATION.md` § *A probe that changes timing…*, along with why counting clean runs proved nothing and forcing the race did. |
 | **Last-seen eviction helper** (`RemoteEntities` #5) | **Back to n=1 as of 2026-08-21** — `netplay_game` implements exactly this shape (`last_seen: HashMap<NetId, f64>` + `AOI_EVICT_SECS`, `evict_stale` in `examples/netplay_game/netplay_game.rs`), so the gate is reachable again and the row is once more waiting on a **2nd** call site, the same bar that held `SnapshotBuffer`. It read n=0 from 2026-08-19, when its one call site went with the examples tree. ⚠️ The rebuild plan *predicted* this — "**Bonus:** AOI streaming restores the `RemoteEntities` last-seen eviction gate" — and the row still went stale for a day, because phase 5a updated the sections it was editing and not the one a different section had forecast. A row that names its own trigger does not update itself. Historical detail — `salvage_run`'s AOI streaming produces **removal-by-omission**: the server never sends a `Bye`, an entity just stops appearing in snapshots, so the client infers eviction from `last_seen` + timeout. Candidate shape (`touch(key, t)` / `expired(now - timeout) -> Vec<K>`) is written up in `docs/REMOTE_ENTITIES_DESIGN.md` § *5th example*, **flagged not built**. Surfaced here 2026-08-10 because that doc was its only home — the four sibling verdicts in the same section all resolved to *keep minimal / zero engine change*, and this is the one that did not. |
+
+### Open — the 2026-12-08 save/asset/data review (group 1)
+
+Group 1 of `plans/2026-12-08-subsystem-review-plan.md`: **17 files / 5,664 lines**, read in full,
+tests included, by one read-only Codex pass (`gpt-6-astra`, medium) — `src/save/`, `save.rs`,
+`src/asset/`, `asset.rs`, `asset_path.rs`, `src/prefab/`, `prefab.rs`, `data_table.rs`,
+`serde_registry.rs`, `ron_registry.rs`, `reflect.rs`, `locale.rs`, `atlas.rs`. Filed **before the
+first fix ships**, per `subsystem-review` rule 7.
+
+⚠️ **Every row is read-derived; none was reproduced.** No test, gate, browser job or sabotage ran.
+Six were re-read against the code by a second session and hold as written — marked *(re-read)*.
+The rest are one reader's claim. Re-derive each before fixing it: a filed diagnosis is a hypothesis.
+
+**Fix now — wrong behaviour (11)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| *(re-read)* **Plain RON writes are not atomic.** `write_ron` calls `fs::write` straight onto the target, so a failure after truncation (disk full) leaves a partial scene/prefab and no previous version. `DataTable::save` has the same shape. The encrypted path already stages through a temp file and renames. | `src/save.rs:203`, `src/data_table.rs:191` | Unit test: injected partial-write failure must leave the previous content intact |
+| *(re-read)* **The staging name is fixed (`<path>.tmp`).** Two concurrent saves to one slot share the temp file, so one can rename it while the other is still writing; an existing unrelated `slot.tmp` is overwritten. Low likelihood. | `src/save.rs:150` | Unit test: sibling `.tmp` preserved; unique temp name per write |
+| **`DataTable::save` writes where it was not loaded from.** Loaded from `/content/items.ron` via the asset root, it keeps `"items.ron"`, saves into the working directory and clears `dirty`; the next reload reads the root copy and the edits appear lost. | `src/data_table.rs:191` | Unit test with distinct root and working-directory files |
+| *(re-read)* **A pinned-root miss falls back to the working directory.** `resolve_in` returns the path unchanged when no root has it, and the caller's read then succeeds against `./items.ron`. ⚠️ The doc says the unchanged return is deliberate (so the error names the requested path) — **decide whether root isolation is a contract before treating this as a bug.** | `src/asset_path.rs:276` | Maintainer decision, then a unit test asserting a pinned-root miss cannot read the cwd copy |
+| **Image cache-key canonicalisation beats root precedence.** `asset_key` makes a working-directory `assets/hero.png` absolute before `resolve`, which passes absolute paths through — the wrong image loads despite an explicit root. | `src/asset.rs:251` | Unit test with two distinguishable images |
+| *(re-read)* **Scene load accepts hierarchy cycles.** Pass 2 calls `hierarchy::attach`, which rejects only self-attachment; `A.parent = B, B.parent = A` loads, and any later descendant walk or subtree delete never terminates. | `src/prefab.rs:416`, `src/hierarchy.rs:54` | Unit test: cycle rejected (bound the repro before calling the traversal) |
+| *(re-read)* **`TextureAtlas::uv_rect` overflows `cols * rows` in `u32`.** 65,536 × 65,536 panics in debug; in release it wraps to 0 and every index maps to tile 0 (the `total == 0` guard hides it). | `src/atlas.rs:30` | Unit test, debug and release |
+| **A hot-reload decode error takes the initial-load failure path.** A half-written image during editing calls `record_failure`: strict mode panics despite its documented hot-reload exemption; non-strict replaces the last good image with magenta. | `src/asset/hot_reload.rs:52` | Unit test: corrupt a previously valid image, inject a reload event, both modes |
+| **A failed image load is cached and never retried.** A transient browser fetch failure returns the cached failed handle forever; native corrupt loads are cached but not watched; the async cache check returns failed entries unchanged. | `src/asset/image_loading.rs:20` | Unit test (native repaired file); browser job for fail-then-succeed |
+| **On wasm, two `AssetServer`s share one completion queue.** Whichever polls first drains the other's results, leaving the other's handle `Loading` forever. Native channels are per-server — cfg drift. | `src/asset/async_loading.rs:98` | Browser job with two servers |
+| **`RonRegistry::insert` keeps the old file binding.** `load("config", path)` then `insert("config", v)`: editing the old file overwrites `v`. | `src/ron_registry.rs:65` | Unit test: load → insert → reload |
+
+**Backlog (6)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| *(re-read)* **An unknown envelope format is read as legacy format 0.** The `(_, value)` arm accepts an authenticated `format: 2` envelope instead of rejecting it. | `src/save.rs:609` | Unit test requiring an unsupported-format error |
+| **Enum-bearing saves cannot migrate**, even through a no-op schema step — the payload always hops through `ron::Value`. Known limitation; the existing test asserts the error. | `src/save.rs:604` | Unit test upgrading an enum-bearing save |
+| **No durability sync.** Neither the staged file nor its directory is `fsync`ed, so power loss after a successful return can lose the save. Not reproduced. | `src/save.rs:151` | Fault-injection / crash testing; an ordinary round-trip cannot judge it |
+| **Native async-loaded images never get a watcher**, so they stay stale after edits. | `src/asset/async_loading.rs:89` | Unit test with a real watcher and a wall-clock deadline |
+| **One file registered under two names reloads only one of them**; a dirty data-table alias can also block the clean one. | `src/data_table.rs:348`, `src/ron_registry.rs:105` | Unit test: both clean aliases update, dirty values kept |
+| **A component serializer error becomes silent omission**, so a scene save succeeds while deleting that component's persisted data. | `src/serde_registry.rs:125` | Unit test with a fallible serializer: save must fail without data loss |
+
+No efficiency claims were made.
+
+### Open — the 2026-12-08 app-core review (group 2)
+
+Group 2 of the same plan: **30 files / 10,824 lines**, read in full by one read-only Codex pass —
+every `src/app/**.rs` except `editor.rs` and `editor/` (14 / 5,357), `app.rs`, `scene.rs`,
+`scene_transition.rs`, `hierarchy.rs`, `camera.rs`, `src/resources/` (8 / 1,060), `components.rs`,
+`pool.rs`, `rng.rs`. Filed before the first fix ships.
+
+⚠️ **Every row is read-derived; none was reproduced**, and the pass was interrupted once and its
+context compacted mid-read, so treat its coverage claim with that in mind. Seven rows were re-read
+against the code by a second session and hold as written — marked *(re-read)*. The hierarchy-cycle
+row duplicates group 1's `prefab.rs:416` row from the API side; fix them together.
+
+**Fix now — wrong behaviour (16)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| *(re-read)* **`hierarchy::attach` permits multi-entity cycles.** Only `child == parent` is rejected; A under B then B under A makes descendant walks and recursive delete non-terminating. | `src/hierarchy.rs:54` | Unit test, bounded repro first (see group 1's `prefab.rs:416`) |
+| *(re-read)* **Re-attaching a child leaves it in its old parent's `Children`.** Move C from A to B, recursively delete A: C is deleted too. | `src/hierarchy.rs:59` | Unit test |
+| **`push_scene` does not suspend the scene beneath**, although its doc says it does — the scheduler runs every system, so a pause menu leaves gameplay advancing. | `src/app/scenes.rs:201`, doc at `:99` | Unit test counting lower-scene updates across push/pop |
+| *(re-read)* **Pop removes the last `owned` systems by position, not ownership.** An App system added after a scene enters is removed on pop, and one scene-owned system keeps running after `on_exit`. | `src/app/scenes.rs:221` | Unit test |
+| *(re-read)* **`LoadProgress.total` counts requests; completion counts deduplicated loads.** The same image requested twice gives `total=2, loaded=1`, so a loading screen waiting for completion never exits. Cached requests after a scene replacement do the same. | `src/app/assets.rs:180` | Unit test |
+| **Scene replacement drops `RenderCapabilities`** — neither persisted nor rebuilt, so later scenes lose what the still-live GPU supports. Check against the v0.139.1 persistence audit before fixing. | `src/app/scenes.rs:35` | GPU job: resource present before and after replacement |
+| **Live GPU particles survive scene replacement** in renderer-owned buffers and keep drawing in the next scene. | `src/app/render/frame.rs:530` | GPU job |
+| **GPU re-initialisation replaces sprite/text renderers but keeps other device-owned state.** Two `screenshot_headless` calls with post-processing can reuse the first device's textures/pipelines and fail validation. | `src/app/window.rs:734` | GPU job |
+| **wasm clamps render scale to ≥ 1, but init can downscale below 1.** A 4096-wide canvas capped to a 2048 buffer reports the wrong logical viewport; rendering and input misalign. cfg drift. | `src/app/schedule.rs:251` | Browser job with an oversized canvas |
+| **Keyboard capture swallows releases as well as presses.** Hold a gameplay key, focus an egui text field, release: the key stays held. | `src/app/window.rs:245` | Eyes, native windowed run |
+| **Camera follow reads local `Transform.position`.** A child at x=10 under a parent at x=1000 is followed to x=10. | `src/app/schedule.rs:519` | Unit test |
+| **Culling bounds omit camera shake; projection includes it.** Edge sprites pop in and out during shake. | `src/camera.rs:213` | GPU job, deterministic shake |
+| *(re-read)* **Slider scene data with `min > max` panics** — `f32::clamp` asserts `min <= max` in the init hook. | `src/app/core_resources.rs:122` | Unit test loading malformed slider data |
+| *(re-read)* **World-preserving reparent inverts a singular parent matrix**; a zero-scale parent stores NaN in the child. | `src/hierarchy.rs:152` | Unit test: rejected or finite |
+| *(re-read)* **`Rng::range` overflows `hi - lo` in `i32`.** `range(i32::MIN, i32::MAX)` panics in debug and gives a wrong interval in release. | `src/rng.rs:64` | Unit test, debug and release |
+| **Weighted pick: finite weights can overflow the total.** Two `f32::MAX` weights make every draw fall to the last entry. | `src/rng.rs:150` | Unit test |
+
+**Backlog (4)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| **(UNMEASURED)** Each frame builds a timing `Vec` and replaces system-name strings in profiling. | `src/app/schedule.rs:425`, `src/resources/profiling.rs:109` | Warmed allocation-counting test (`alloc-measure`) |
+| **(UNMEASURED)** Hierarchy scratch clears child vectors but never drops dead parent keys; spawn/despawn churn grows it. | `src/hierarchy.rs:345` | Unit test: bounded entries under churn |
+| **(UNMEASURED)** `step_headless` never drains frame draw queues; long offline runs accumulate stale commands. | `src/app/schedule.rs:175` | Unit test on queue lengths after repeated steps |
+| **GPU particles advance on unscaled `last_dt`**, so they keep moving under `TimeScale(0)` or editor pause. Freeze semantics need deciding first. | `src/app/render/frame.rs:549` | GPU job comparing particle state across paused frames |
+
+### Open — the 2026-12-08 network review (group 3)
+
+Group 3 of the same plan: **8 files / 1,641 lines** (`src/network.rs` + `src/network/*`), read in
+full with inline tests by one read-only Claude pass (Opus 5.5, low effort, plan mode), plus the
+`netplay_game` call sites. Filed before the first fix ships.
+
+⚠️ **Every row is read-derived; none was reproduced.** Four were re-read against the code by a
+second session and hold as written — marked *(re-read)*. No defect was found in
+`remote_entities.rs`, `event.rs`, or the shared `push_bounded` queue itself.
+
+**Fix now — wrong behaviour (6)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| *(re-read)* **Native connect has no timeout.** `tungstenite::connect` blocks; `read_timeout` is set only after the handshake. A server that accepts TCP and never answers hangs the thread forever — `disconnect()` and `Drop` cannot end it, no event ever arrives, and each reconnect leaks another stuck thread. | `src/network/native.rs:46` | Unit test: a `TcpListener` that accepts and stays silent must yield `Error`/`Disconnected` within a bound. Hang-shaped — bound the repro first (gotcha 1) |
+| *(re-read)* **A send failure ends the thread silently.** It sets `connected = false` and returns with no `Error` or `Disconnected`, so `netplay_game` (which drops its world only on `Disconnected`) freezes on "Connected". | `src/network/native.rs:97-112` | Unit test: server closes at once, client keeps sending — `Disconnected` must arrive |
+| *(re-read)* **A full receive queue drops lifecycle events too.** `push_bounded` treats `Connected`/`Disconnected`/`Error` like any message: over 1,024 events in a frame followed by a close, and `Disconnected` is only counted, never delivered. Both platforms. | `src/network.rs:80-95`, `src/network/native.rs:189-202` | Unit test: fill the queue, push `Disconnected`, it must survive the drain |
+| *(re-read)* **`SnapshotBuffer::push` keeps the old value on a duplicate stamp.** The doc says so deliberately, but `netplay_game` stamps with its frame clock (`netplay_game.rs:396`), so two `Snap`s in one frame discard the newer position. `snapshot_buffer_ignores_out_of_order_stamps` pins the current behaviour. **Decide: replace-on-equal, or stamp differently in the game.** | `src/network/snapshot.rs:71-74` | Unit test: `push(1.0,a); push(1.0,b)` then `sample` returns `b` |
+| **`max_message_bytes` is checked after the whole message is received.** tungstenite runs with its defaults (64 MiB message, 16 MiB frame), so the 64 KiB limit does not bound allocation. **(UNMEASURED)** | `src/network/native.rs:46, 135` | Unit test with `connect_with_config` + `WebSocketConfig`: an oversized frame is refused |
+| **wasm copies the whole payload into linear memory before the size check** (`as_string()`, `Uint8Array::to_vec()`), and the browser has no receive cap — one 1 GB message can abort the page. Check `byteLength` / string length first. | `src/network/wasm_impl.rs:106, 124-126` | Browser job: large-message smoke in `wasm-smokes` |
+
+**Backlog (6)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| **wasm `try_send_*` reports success on a `CLOSING`/`CLOSED` socket** (the browser drops it silently per spec); native returns `false` after the thread ends. cfg drift. | `src/network/wasm_impl.rs:242, 266` | Browser job |
+| **A dead thread is logged as "send queue full"**, misnaming the cause (log only). | `src/network/native.rs:218, 229` | Unit test on `try_send` after the thread ends |
+| **`disconnect()` while `CONNECTING` (wasm) drops the `pending` queue with no signal**, so a lost join message is invisible. | `src/network/wasm_impl.rs:269-273` | Browser job |
+| **wasm `Drop` sends no `Disconnected`**; native does, though nobody can receive it. Documented, but event order on reconnect differs by platform. | `src/network/wasm_impl.rs:302-313` | Read against the doc, or a browser job |
+| **A NaN stamp passes `t <= back.t`** and breaks ordering (no hang). Not reachable with the example's clock. | `src/network/snapshot.rs:71` | Unit test |
+| **(UNMEASURED)** `poll()` builds a new `Vec` via `drain(..).collect()` on frames with events. | `src/network/system.rs:33`, `native.rs:276` | Allocation-counting test (`alloc-measure`) |
+
+### Open — the 2026-12-08 input review (group 4)
+
+Group 4 of the same plan: **8 files / 2,988 lines** (`src/input/*`, `input_buffer.rs`,
+`input_script.rs`), read in full with inline tests by the same read-only Claude pass (Opus 5.5,
+low), plus the call sites in `src/app/window.rs` (185–555, 895–930) — rows anchored there are
+outside the group but filed here because input found them. Filed before the first fix ships.
+
+⚠️ **Every row is read-derived; none was reproduced.** Four were re-read by a second session and
+hold — marked *(re-read)*. The egui key-release row **duplicates group 2's `window.rs:245` row**;
+fix once. Found sound: `state.rs` press/release edges and `flush` order, and `input_script`'s RON
+parsing (bad input returns `Err`, no panic), frame ordering and stable sort.
+
+**Fix now — wrong behaviour (5)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| *(re-read)* **`just_pressed_with_gamepad` is level-triggered for axis bindings.** Documented, but against its name: a stick-bound menu "down" fires every frame while held (60 rows/s); the same action on a key moves one row. | `src/input/map.rs:242-244` | Unit test: axis held at 0.8 across a `flush` must not report `true` twice |
+| **A gilrs panic leaves gamepad slots held.** The handler sets `self.gilrs = None` but never clears `GamepadState`; a button or stick held at that moment stays held for the session. | `src/app/window.rs:914-919`, `src/input/gamepad.rs:113-117` | Unit test on a slot-clearing helper; the panic path by eye on hardware |
+| *(re-read)* **egui keyboard capture drops key releases** — same defect as group 2's row; the mouse path already guards this (`window.rs:372-376`). | `src/app/window.rs:245-265` | Eyes in the docked editor, or a unit test on an extracted predicate |
+| *(re-read)* **`input_script` accepts `Click("Back")` / `"Forward"` but `InputState` tracks only three buttons**, so the action is a silent no-op — against the file's own "unknown names are errors" rule (`:163-165`). A selftest using it passes while the game never sees a click. | `src/input_script.rs:440-448`, `src/input/state.rs:242-249` | Unit test: `from_ron_str` with `Click("Back")` errors (or the button is tracked) |
+| *(re-read)* **`pinch_delta` is overwritten, not accumulated.** Two finger moves in one frame keep only the last; pinch speed depends on the device's event rate. | `src/input/touch.rs:100-119, 208-210` | Unit test: both fingers spread 10 in one frame gives 20 |
+
+**Backlog (10)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| **macOS gamepad slots follow list order**, so unplugging pad 0 shifts pad 1 into slot 0 (P2 drives P1) and fakes edges; gilrs pins slots by id. cfg drift. | `src/input/gamepad_macos.rs:32-47` vs `gamepad.rs:174-185` | Eyes, macOS with two pads; the diff logic by unit test |
+| **(HYPOTHESIS)** Deadzone may differ by backend — macOS passes raw values, gilrs filters. | `gamepad_macos.rs:130-139` vs `gamepad.rs:202-206` | Eyes: idle axis values on both platforms |
+| **(HYPOTHESIS)** Pads connected before start may never get a `Connected` event, so no slot. | `src/app.rs:202`, `gamepad.rs:174` | Eyes on hardware (Linux/Windows) |
+| **Touch-as-mouse ignores finger identity** — a second finger moves the cursor, and lifting the first releases while the second is down. | `src/app/window.rs:485-495` | Eyes on a touch device, or unit test on an extracted predicate |
+| **Focus loss clears `InputState` but not `TouchState`**; a touch with no `Ended`/`Cancelled` stays active forever. | `src/app/window.rs:520-524` | Eyes on a touch device |
+| **`Cancelled` is handled like `Ended`**, so a system gesture can register a swipe. | `src/app/window.rs:477-478`, `touch.rs:122-127` | Unit test once a cancel path exists |
+| **Trackpad `PixelDelta` is not divided by the scale factor** — scroll is 2× faster on Retina. | `src/app/window.rs:419-420, 429-430, 441` | Eyes on two DPIs |
+| **Coyote time refills after a consumed jump** if the controller still reports grounded one frame late — a mid-air second jump. | `src/input_buffer.rs:105-110, 116-120` | Unit test with the stated grounded/press/tick sequence |
+| **`KeyPress` on a key held by `KeyDown` releases it next frame**, breaking "hold to walk, tap the same key". | `src/input_script.rs:246-249` | Unit test |
+| **(UNMEASURED)** macOS builds a `HashSet` + `HashMap` per pad per event-loop wake. | `src/input/gamepad_macos.rs:64, 130` | Allocation-counting test, macOS only |
+
+### Open — the 2026-12-08 physics/collision review (group 5)
+
+Group 5 of the same plan: **18 files / 5,312 lines** (`src/physics/**`, `src/collision/*`,
+`trigger_zone.rs`, `zone_effect.rs`), read in full with inline tests by the same read-only Claude
+pass (Opus 5.5, low), plus `src/resources/time.rs:57-72` (frame dt capped at 0.1 s) and the
+`platformer_game` call sites. Filed before the first fix ships.
+
+⚠️ **Every row is read-derived; none was reproduced.** All three fix-now rows were re-read by a
+second session — marked *(re-read)*. `zone_effect` has no game use, so its rows can only be judged
+by unit test. Found sound: `CollisionGroups` mutual filtering, one-way-platform cleanup on despawn,
+`Stopped` for a despawned contact, and RON parsing returning `Err` without panicking.
+
+**Fix now — wrong behaviour (3)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| *(re-read)* **`PhysicsSystem` keeps last frame's contact sets across a scene reset.** `PhysicsWorld` is scene state and is dropped, but an App-level `PhysicsSystem` (as `platformer_game` registers it, `:1200`) keeps `active_contacts`, `active_intersections` and `prev_col_map`. The new world reuses rapier handles from 0, so on restart a pair that was touching before gets no `Started`/`Entered`, and old pairs emit `Stopped`/`Exited` for despawned entities — a checkpoint or hazard sensor is dead right after a restart. | `src/physics/system.rs:54-62, 190-197, 237-244` | Unit test: run once, swap in a fresh `PhysicsWorld` with the same layout, run again — `Started` must fire |
+| *(re-read)* **`TriggerZone` reads its centre from local `Transform.position`.** `CollisionGrid` was fixed for exactly this (`grid.rs:128-136`) and uses `GlobalTransform`; zones were not. A child "aggro" zone stays near the origin instead of following its parent. | `src/trigger_zone.rs:182` | Unit test: child zone with `GlobalTransform` (500, 500) fires `Entered` for a target beside it |
+| *(re-read)* **`CollisionGrid` does not validate cell size or collider size.** Cell 0 or a radius of `1e30`/inf turns `floor() as i32` into `i32::MIN/MAX`, and the `col_min..=col_max` loops run ~2³²×2³² times; `candidates_in_aabb` the same. `CollisionGridSystem::new(0.0)` or a RON zone with `Circle(radius: 1e30)` hangs the game while memory grows. | `src/collision/grid.rs:145-154, 176-205`, `CollisionGridSystem::new` `:231` | Unit test. Hang-shaped — bound the repro outside the repo first (gotcha 1) |
+
+**Backlog (10)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| **Physics steps the variable frame dt (≤ 0.1 s) in one go, and no body factory enables CCD.** One 0.1 s hitch moves a 30 u/s bullet 3 u — through a 0.5 u wall — and results depend on frame rate. | `src/physics/system.rs:161`, `world.rs:334-351`, `body_factory.rs` | Unit test: one dt=0.1 vs six dt=1/60 against a thin floor |
+| **`col_map` holds only `PhysicsBody.collider_handle`**, so contacts with tile colliders or extra colliders on a body are dropped — no `Started` on landing on tiles. | `src/physics/system.rs:164-169` | Unit test: body on a tile collider |
+| **One-way platforms test only the pre-move foot height**; a large single-frame fall (0.1 s hitch) passes through. | `src/physics/world/character_movement.rs:53, 63-69` | Unit test with one large `desired.y` |
+| **(UNCHECKED)** Painting a tile at runtime creates a fixed collider inside a standing character; whether rapier's controller escapes is unverified. | `src/physics/world/tile_collider.rs:55-70, 188-192` | Eyes in the editor, then a unit test |
+| **(HYPOTHESIS)** Per-tile box colliders may snag a character at seams (ghost collisions). | `tile_collider.rs:64-66` | Unit test: horizontal run over a tile row, per-frame x advance equals desired |
+| **Tile collider sync compares occupancy only**; changing the tilemap's `origin` or `tile_size` leaves colliders at the old place (undocumented, unlike the kind-change limit). | `tile_collider.rs:143-193` | Unit test |
+| **Despawning a zone emits no `Exited`** for the targets inside it, so "while inside" effects never end. | `src/trigger_zone.rs:181-213` | Unit test |
+| **(UNMEASURED)** `zone_effect` clones the whole effect table on every frame with events — and `Stayed` fires every frame while anyone is inside, which the earlier idle-frame skip does not cover. | `src/zone_effect.rs:206-208` | Allocation-counting test |
+| **(UNMEASURED)** Trigger zones build several `Vec`s per zone per frame, single-cell queries clone the cell list, and `contains` makes membership O(n²) per zone. | `src/trigger_zone.rs:179-212`, `src/collision/grid.rs:184-188` | `tests/per_frame_alloc.rs`-style test |
+| **(UNMEASURED)** Erasing tiles rebuilds the whole `query_pipeline` per erased cell — a large erase costs cells × colliders. | `tile_collider.rs:170-177`, `body_factory.rs:284` | Timing test |
+
+### Open — the 2026-12-08 map/pathing review (group 6)
+
+Group 6 of the same plan: **9 files / 5,753 lines** (`src/tilemap/*`, `mapgen.rs`,
+`pathfinding.rs`, `fov.rs`, `steering.rs`), read in full with inline tests by the same read-only
+Claude pass (Opus 5.5, low), plus call sites in `puzzle_grid_game`, `platformer_game`,
+`rpg_quest_game` and `survivor_game`. Filed before the first fix ships.
+
+⚠️ **Every row is read-derived; none was reproduced.** Both fix-now rows were re-read by a second
+session — marked *(re-read)*. Found sound by derivation: hex (pointy/flat) world↔cell formulas and
+`axial_round`, isometric per-axis rounding, hex autotile neighbour offsets, diagonal A* heuristic
+admissibility, BSP/cave/maze connectivity guarantees, and `Seek`/`Flee` zero-vector handling.
+
+**Fix now — wrong behaviour (2)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| *(re-read)* **`bump_generation` after an `origin`/`tile_size` change does not rebuild.** When no cell value changed, the system hits `continue` before repositioning and without updating `cached_generation` — against the doc's promise (`mod.rs:191-196`). Tiles stay put, and since the generation never matches again, every later frame clones the whole grid twice (`system.rs:194-202, 324`). `projection` and `z` changes the same. The games only use `set_tile`, so none hits it. | `src/tilemap/system.rs:341-343` | Unit test: run, change `origin`, `bump_generation`, run — tile `Transform`s moved |
+| *(re-read)* **FOV radius is unbounded.** `radius * radius` overflows `i32` from 46,341 (debug panic), and the scan runs to `radius` regardless of map size, so a large radius on a 5×5 map effectively hangs. | `src/fov.rs:270-271` | Unit test: `FovMap::new(5,5).compute(IVec2::ZERO, 50_000)` returns. Hang-shaped — bound the repro first (gotcha 1) |
+
+**Backlog (12)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| **Change detection is generation + size only.** Replacing the `Tilemap` component with a same-size new one (generation 0) keeps the old level on screen; changing only `TilemapAutotile` or `TileAnimationSet` is not picked up either. | `src/tilemap/system.rs:187-191` | Unit test |
+| **Tile animation `elapsed` is an ever-growing `f32`**; after ~2¹⁷ s (~36 h) `+= dt` rounds away and animation stalls. | `src/tilemap/animation.rs:280` | Unit test from `elapsed = 2e5` |
+| **`world_to_tile` maps NaN to `Some((0,0))`** (`NaN < 0.0` is false, `NaN as usize` is 0), and returns `Some` past the end of short ragged rows. | `src/tilemap/mod.rs:311-318` | Unit test |
+| **A\* does not check the start cell** — from inside a wall it returns a path out; from off-map it can path in via edge cells. | `src/pathfinding.rs:211-221, 311-321` | Unit test |
+| **(UNMEASURED)** **A\* has no search bound**: an unreachable but walkable goal floods the whole connected region into a `HashMap` — per enemy, per frame. | `src/pathfinding.rs:233-266` | Unit test on expanded-node count; time needs measuring |
+| **(UNCHECKED)** Recursive shadowcasting is known to leak light through diagonal wall gaps, while `find_path_diagonal` forbids corner cutting — sight and movement disagree. | `src/fov.rs:282-306` | Unit test: walls at (1,0) and (0,1), is (1,1) beyond visible? |
+| **FOV treats off-map cells as transparent**, so an off-map observer sees in across the edge. | `src/fov.rs:169-171` | Unit test |
+| **`DungeonParams` are not validated**: `min_leaf <= 0` with a large `max_depth` always splits, 2^depth leaves. | `src/mapgen.rs:338-344` | Unit test, hang-shaped — bound it first |
+| **`Arrive` with `stop_radius < 0` at distance 0 normalises a zero vector** → NaN position forever. | `src/steering.rs:259-271` | Unit test |
+| **Seek/Arrive do not clamp a step larger than the remaining distance** — `survivor_game` chasers jitter on top of the player; `Arrive` overshoots at large dt. | `src/steering.rs:194-199, 259-268` | Eyes, or a unit test |
+| **Removing a behaviour leaves `SteeringVelocity` applied** — the entity slides on forever. Undocumented whether intended. | `src/steering.rs:327-341` | Unit test |
+| **(UNMEASURED)** Tile animation builds a new `Vec` every frame. | `src/tilemap/animation.rs:273` | `tests/per_frame_alloc.rs` |
+
+### Open — the 2026-12-08 game-logic review (group 7)
+
+Group 7 of the same plan: **18 files / 5,606 lines** (`src/dialogue/*`, `src/scripting/*`,
+`scripting.rs`, `behavior.rs`, `coroutine.rs`, `timer.rs`, `history.rs`), read in full with inline
+tests by the same read-only Claude pass (Opus 5.5, low). Rhai behaviour was checked against the
+locked rhai 1.25.0 source. **No game uses** `ScriptRunner`, `DialogueTree`/`DialogueRegistry` or
+`BehaviorSystem` (`rpg_quest_game` ticks `BehaviorTree` itself, `:847-849`) — rows there are
+unit-test only. Filed before the first fix ships.
+
+⚠️ **Every row is read-derived; none was reproduced.** All three fix-now rows were re-read by a
+second session — marked *(re-read)*. Found sound: `History` (redo cleared on record, capacity
+trimming incl. 0, swap-based undo/redo), `Coroutine` carry-over and zero/negative waits,
+`repeating(0.0)` not accumulating, `DialogueTree` load-time rejection of dangling `goto`/duplicate
+ids, UTF-8-safe typewriter, `Sequence`/`Selector` child reset, script op/size/depth limits,
+generation-checked despawn, `DialogueVars` persistence in `rpg_quest_game` (`:1285`).
+
+**Fix now — wrong behaviour (3)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| *(re-read)* **`Timer::once(0.0)` (or negative) never reports `just_finished`.** It is `finished()` at construction, so the first `tick` returns early. "Fire once next frame" never fires. | `src/timer.rs:44-47, 69-71` | Unit test: `once(0.0)`, one `tick`, `just_finished()` |
+| *(re-read)* **A repeating timer fires once per frame however many periods passed** — the rest are discarded by `%`, and there is no count API. The test `repeating_catches_up_…` only bounds `elapsed`. A 2 s hitch in `survivor_game` fires one shot where several were due; spawns the same. | `src/timer.rs:49-57` | Unit test: `repeating(1.0)`, `tick(3.5)` → 3 fires |
+| *(re-read)* **Script top-level statements run on every call.** rhai 1.25's `call_fn` defaults to `eval_ast: true`, so top-level code runs before `on_start` and before every `on_update` — a top-level `spawn_entity();` spawns every frame, `bb_set_int("hp", 100);` resets hp every frame. | `src/scripting/execution.rs:113, 116-122, 304` | Unit test: top-level `spawn_entity();`, 3 frames, count spawns |
+
+**Backlog (12)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| Compilation uses a default `Engine::new()`, so `ScriptingLimits::max_expr_depth` never reaches the parser; deep expressions fail to compile and silently become an empty script. | `src/scripting/loading.rs:25` | Unit test |
+| `bb_set_int` truncates i64→i32 and `bb_set_float` f64→f32 silently (3,000,000,000 stores negative). | `src/scripting/execution.rs:168-169` | Unit test |
+| A failed `on_start` still sets `started`, so it is never retried; hot reload does not reset it either. | `src/scripting/execution.rs:112-115` | Unit test |
+| `Sequence` is memoised: while a later child is `Running`, earlier conditions are not re-checked — a guard keeps chasing a player it no longer sees (`rpg_quest_game` guards use `Sequence`). | `src/behavior.rs:221-234` | Unit test, or eyes |
+| `Inverter`, `AlwaysSucceed` and `BehaviorTree::tick` never reset a finished child; a stateful root restarts from stale state. | `src/behavior.rs:299-337, 355-357` | Unit test |
+| **(UNMEASURED)** `BehaviorSystem` allocates a `Vec` and takes/re-adds the component per entity per frame. | `src/behavior.rs:386` | `tests/per_frame_alloc.rs` |
+| `CoroutineRunner` is not registered persistent, so after a scene reset the system silently stops and the documented `resource_mut::<CoroutineRunner>().unwrap()` panics. | `src/coroutine.rs:249-251` | Unit test |
+| `DialogueBox::localized` starts with empty `lines`, so `is_finished()` is true before the first localisation pass — and forever without a `LocaleResource`. | `src/dialogue/model.rs:221-237, 471-473` | Unit test |
+| On-screen choice numbers count only visible (condition-passing) choices; the simple `choose(i)` indexes all of them, so "choice 2" picks a different line. | `src/dialogue/model.rs:389-414` vs `system.rs:86-90` | Unit test |
+| `Eq` requires the same variant (`Int(10) != Float(10.0)`), but ordering compares as f64 — so `Ge` and `Le` are both true while `Eq` is false. | `src/dialogue/vars.rs:140-152` | Unit test |
+| A branch node with no choice falls through to the next node; accidental fall-through into a sibling branch and unreachable nodes are not reported. | `src/dialogue/tree.rs:168-200` | Unit test |
+| **(UNMEASURED)** `DialogueSystem` clones `DialogueStyle` and all of `DialogueVars` every frame, even with no dialogue box. | `src/dialogue/system.rs:64-77` | `tests/per_frame_alloc.rs` |
+
+### Open — the 2026-12-08 animation review (group 8)
+
+Group 8 of the same plan: **13 files / 5,936 lines** (`src/animation/*`, `skeletal.rs`, `tween.rs`,
+`timeline.rs`, `anim_effect.rs`) by the same Claude pass. ⚠️ **Not read in full:**
+`animation/state_machine/tests.rs` (873 lines) was only searched for crossfade/self-transition test
+names; the other 12 files were read in order with their tests. `skeletal`, `timeline` and
+`anim_effect` have no game use. Filed before the first fix ships.
+
+⚠️ **Every row is read-derived; none was reproduced.** Both fix-now rows were re-read by a second
+session — marked *(re-read)*.
+
+**Fix now — wrong behaviour (2)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| *(re-read)* **A crossfaded self-transition does not restart the clip.** With `crossfade_dur > 0` the state machine calls `play_with_crossfade` before the `self_transition` branch, and that returns early for the same clip — the instant-transition fix never reached the crossfade path. `attack → attack` on `AnimationEnd` with a 0.1 s fade plays once, freezes on the last frame, and re-fires the transition every frame. Two different states sharing one clip have the same problem on the instant path. | `src/animation/state_machine.rs:517-521`, `player.rs:118-120` | Unit test: one-shot clip, crossfaded self-transition, `current_frame` returns to 0 |
+| *(re-read)* **`f32::clamp(0.0, duration)` panics on a negative or NaN skeletal clip duration** — loaded data with `duration: -1.0, looping: false` panics `SkeletalAnimationSystem` on the first frame. | `src/skeletal.rs:233` | Unit test: duration -1 does not panic |
+
+**Backlog (11)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| State machine + blend tree on one entity: the state machine's reconcile reverts the clip each time a crossfade ends and the blend tree, having recorded its request, never re-asks. The doc says only that a transition "interrupts" the fade. `platformer_game` avoids it by splitting entities. | `src/animation/state_machine.rs:537-545` vs `blend_tree.rs:21-27` | Unit test |
+| A NaN crossfade duration passes `<= 0.0`, so the fade never ends — `AnimationEnd` never fires and the blend tree defers forever. | `src/animation/player.rs:127` | Unit test |
+| Frames the incoming clip passes during a crossfade emit no events (documented), so a "hit" event on frame 1 of a short attack is lost. | `src/animation/system.rs:85-103`, `events.rs:43-44` | Unit test |
+| `columns * rows` in `u32` without overflow check (`70000 × 70000` from RON). | `src/animation/clip_set.rs:108` | Unit test |
+| A looping `TweenSequence` loop never exits on NaN `dt`, or on `dt` ≳ 1.7e7 (`dt -= 1.0` no longer changes it); a negative segment grows `dt`. Hang-shaped — bound it first. | `src/tween.rs:313-357` | Unit test with a bound |
+| A single-key skeletal track at NaN time underflows `keys[i - 1]` and panics. | `src/skeletal.rs:78-83` | Unit test |
+| Skeletal keys are not sorted (unlike `Track`); `add_bone` with an unknown parent silently roots the bone (`:300`). | `src/skeletal.rs:52, 78-82` | Unit test |
+| A NaN-time timeline keyframe sorts last and leaks its value as the segment's `b` (`[0→0, 1→1, NaN→99]` sampled at 1.5 gives 99); the test checks only `Some`. | `src/timeline.rs:46-58, 86-96` | Unit test |
+| **(UNMEASURED)** Three `add_component` calls per animated entity per frame (`UvRect`, `BlendWeight`, `BlendUv`). | `src/animation/system.rs:198-200` | `tests/per_frame_alloc.rs` |
+| **(UNMEASURED)** Per-frame `Vec`s, and take/re-add of the timeline component per entity. | `src/timeline.rs:299-380`, `src/skeletal.rs:205, 209-246` | `tests/per_frame_alloc.rs` |
+| **(UNMEASURED)** `anim_effect` deep-copies its binding table on every frame with events. | `src/anim_effect.rs:180-182` | `tests/per_frame_alloc.rs` |
+
+### Open — the 2026-12-08 effects review (group 9 + leftovers)
+
+Group 9 of the same plan plus its leftovers: **15 files / 4,141 lines** (`src/particle/*`,
+`gpu_particle.rs`, `hit_flash.rs`, `sprite_trail.rs`, `effect.rs`, `floating_text.rs`,
+`parallax.rs`, `ysort.rs`, and `text_measure.rs`, `nine_slice.rs`, `debug_ui.rs`, `color.rs`,
+`material.rs`) by the same Claude pass, read in order with tests. `measure_text` has no game use.
+Filed before the first fix ships. **This closes the read phase of the plan** — all nine groups
+are filed.
+
+⚠️ **Every row is read-derived; none was reproduced.** All three fix-now rows were re-read by a
+second session — marked *(re-read)*.
+
+**Fix now — wrong behaviour (3)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| *(re-read)* **GPU emission lacks all three guards the CPU path has** (`particle/mod.rs:351-367, 379`): an infinite `spawn_rate` makes the interval 0 and the `while` never ends; there is no `max_per_frame`, so a 2 s hitch floods the 4096-slot ring and overwrites itself; and a negative `velocity_spread` panics `gen_range` (no `abs()`). `capacity: 0` panics on `% 0`. The existing test imitates the cursor maths instead of calling the function. | `src/gpu_particle.rs:151-159` | Unit test on `collect_new_particles` with a negative spread and infinite rate. Hang-shaped — bound it first |
+| *(re-read)* **Data-driven `Flash` re-adds `HitFlash` on every event**, and `HitFlash` captures the sprite's *current* colour as its base on first run — so a re-flash mid-fade records a half-white base. Repeated hits (standing in a damage zone) leave the sprite permanently white. Both games guard with `get::<HitFlash>().is_none()` (`survivor_game.rs:699`, `platformer_game.rs:617`); the data path does not. | `src/effect.rs:191-192`, `hit_flash.rs:119` | Unit test: re-apply mid-fade, run out, colour restored |
+| *(re-read)* **Nine-slice borders larger than the panel overflow it.** Only the centre collapses to 0; the borders keep full size and are laid out from the left, so a 100-wide panel with 80 borders draws from −50 to 110. The test checks only positive sizes. Reachable by shrinking `rpg_quest_game`'s dialogue panel. | `src/nine_slice.rs:106-108, 118-120` | Unit test: every sub-quad within `[-w/2, w/2]` |
+
+**Backlog (9)**
+
+| Item | Where | What settles it |
+|---|---|---|
+| UV borders summing past 1 give a negative centre UV width while the positional centre survives — a flipped sample. | `src/nine_slice.rs:129-150` | Unit test |
+| **(HYPOTHESIS)** Sprites pass `Color` floats straight to the shader; text passes `to_u8()` to glyphon. If glyphon treats those as sRGB, the same `Color` renders at different brightness. glyphon's handling unchecked. | `src/renderer/text/renderer.rs:316` vs `color.rs`, `context.rs:150` | GPU render job, or eyes |
+| The text measurer is built once and never rebuilt when `ExtraFonts`/`FontData` change; it also shapes at unscaled size while the renderer shapes at DPR-scaled size, so hinting can disagree. | `src/text_measure.rs:193-197` | Unit test |
+| A NaN particle lifetime never expires (`age >= NaN` is false); colour lerp goes NaN. | `src/particle/mod.rs:258` | Unit test |
+| Sprite trail resets its accumulator to 0 instead of `-= interval`, so spacing depends on frame rate (0.045 s asks, 0.05 s at 60 fps, 0.067 s at 30); a NaN lifetime never expires. | `src/sprite_trail.rs:145` | Unit test |
+| NaN `secs`/`lifetime` never finish `HitFlash` / floating text. | `src/hit_flash.rs:100`, `src/floating_text.rs:164` | Unit test |
+| Equal-y entities get equal z, so their order depends on the renderer's sort stability (unchecked) — possible flicker. | `src/ysort.rs:54` | Eyes |
+| Parallax records base position and camera anchor once, then overwrites any later move by the game; there is no wrap. | `src/parallax.rs:80-86` | Unit test |
+| **(UNMEASURED)** Per-frame `Vec`s and string clones; `lookup_emitter` builds a sorted name list per lookup. | `src/particle/mod.rs:241-315`, `src/gpu_particle.rs:128-133`, `src/floating_text.rs:208-225`, `src/effect.rs:115-117` | `tests/per_frame_alloc.rs` |
 
 ### Recorded gap — the 2026-09-01 timing-check review's missing list
 
@@ -1220,6 +1564,10 @@ Context for judging new work — not to-dos. Anything here that becomes actionab
   barred. ⚠️ GitHub silently disables a scheduled workflow after 60 days without repository
   activity — if the nightly goes quiet, check that before believing the tests got better;
   `workflow_dispatch` always works.
+  ⏸️ **Paused 2026-12-08 at the maintainer's request.** That timeout fired on 2026-11-17 (60 days
+  after the last commit, 2026-09-18; the last run passed) and the workflow is now
+  `disabled_inactivity`. It is being left off deliberately, not by oversight — a new push does not
+  re-enable it. Resume with `gh workflow enable soak.yml`.
 
 ---
 
