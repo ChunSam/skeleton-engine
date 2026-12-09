@@ -8,6 +8,10 @@ pub struct SystemConfig {
     pub(crate) before: Vec<SystemLabel>,
     pub(crate) after: Vec<SystemLabel>,
     pub(crate) set: Option<SystemLabel>,
+    /// Which scene registered the system: `0` for the App (and built-ins), otherwise the token
+    /// `App` gave the scene when it entered. `SceneCmd::Pop` removes exactly the popped scene's
+    /// systems by this, not by position.
+    pub(crate) owner: u64,
 }
 
 impl SystemConfig {

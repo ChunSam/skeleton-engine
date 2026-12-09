@@ -59,6 +59,21 @@ impl App {
         for (tid, boxed) in preserved {
             self.world.insert_resource_erased(tid, boxed);
         }
+        // `LoadProgress` was just rebuilt at zero; loads it counted no longer belong to it —
+        // unless the game registered it persistent, in which case it kept its counts.
+        if !self
+            .persistent_resources
+            .contains(&std::any::TypeId::of::<LoadProgress>())
+        {
+            self.load_progress_pending.clear();
+        }
+        // GPU particles live in the renderer's buffers, not the World, so the reset above did not
+        // touch them and the old scene's sparks kept drawing in the new one. Dropping the renderer
+        // clears them; it is rebuilt lazily when the next emitter appears.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.render.gpu_particle_renderer = None;
+        }
         self.editor.inspector_selected = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -96,10 +111,14 @@ impl App {
         self.apply_scene_cmd(SceneCmd::Replace(scene));
     }
 
-    /// Pushes a scene onto the stack, suspending (not destroying) the current one — the App-level
+    /// Pushes a scene onto the stack without destroying the current one — the App-level
     /// convenience for `SceneCmd::Push`, mirroring [`set_scene`](App::set_scene). Useful for
-    /// overlays like a pause menu or inventory that resume the scene beneath on
+    /// overlays like a pause menu or inventory that return to the scene beneath on
     /// [`pop_scene`](App::pop_scene).
+    ///
+    /// ⚠️ The scene beneath is **not suspended**: its systems keep running every frame. Gate them
+    /// on your own state (a `Paused` flag the overlay sets) or with
+    /// [`set_enabled`](App::set_enabled) on a system set.
     pub fn push_scene(&mut self, scene: Box<dyn Scene>) {
         self.apply_scene_cmd(SceneCmd::Push(scene));
     }
@@ -157,10 +176,13 @@ impl App {
 
         match cmd {
             SceneCmd::Replace(mut new_scene) => {
-                // Measured before the stack is drained — `owned` lives on the stack entries.
+                let scene_len = self.systems.len().saturating_sub(tail);
                 let orphaned = app_registered_system_count(
-                    self.systems.len().saturating_sub(tail),
-                    self.scene_stack.iter().map(|(_, owned)| *owned).sum(),
+                    scene_len,
+                    self.system_meta[..scene_len.min(self.system_meta.len())]
+                        .iter()
+                        .filter(|m| m.owner != 0)
+                        .count(),
                 );
                 if orphaned > 0 {
                     log::warn!(
@@ -179,63 +201,65 @@ impl App {
                 // Scene systems occupy `systems[..systems.len()-tail]`.
                 // Drain the scene portion (everything before the tail) so the tail
                 // built-ins remain and their indices collapse back to the front.
-                let scene_len = self.systems.len().saturating_sub(tail);
                 self.systems.drain(..scene_len);
                 self.system_meta.drain(..scene_len);
                 self.reconcile_meta(); // sync meta (no-op when lengths already equal)
                 self.reload_scene();
-                let before = self.systems.len(); // = tail (only built-ins remain)
+                let token = self.next_token();
                 {
                     let mut registrar = SystemRegistrar::new_with_tail(
                         &mut self.systems,
                         &mut self.system_meta,
                         tail,
+                        token,
                     );
                     new_scene.on_enter(&mut self.world, &mut registrar);
                 }
-                // `owned` = scene systems added (tail entries are not counted).
-                let owned = self.systems.len() - before;
-                self.scene_stack.push((new_scene, owned));
+                self.scene_stack.push((new_scene, token));
                 self.reconcile_meta(); // ensure lengths stay equal (no-op when registrar kept them in sync)
             }
             SceneCmd::Push(mut new_scene) => {
-                let before = self.systems.len(); // includes tail
+                let token = self.next_token();
                 {
                     let mut registrar = SystemRegistrar::new_with_tail(
                         &mut self.systems,
                         &mut self.system_meta,
                         tail,
+                        token,
                     );
                     new_scene.on_enter(&mut self.world, &mut registrar);
                 }
-                // `owned` = systems inserted before the tail by this scene.
-                let owned = self.systems.len() - before;
-                self.scene_stack.push((new_scene, owned));
+                self.scene_stack.push((new_scene, token));
                 self.reconcile_meta(); // ensure lengths stay equal (no-op when registrar kept them in sync)
             }
             SceneCmd::Pop => {
-                if let Some((mut scene, owned)) = self.scene_stack.pop() {
+                if let Some((mut scene, token)) = self.scene_stack.pop() {
                     scene.on_exit(&mut self.world);
-                    // Remove `owned` scene systems from just before the tail.
-                    // `scene_len` = total non-tail systems before the pop.
+                    self.reconcile_meta();
+                    // Remove exactly the popped scene's systems, wherever they sit. Removing the
+                    // last N by position took an App system added after the scene entered, and
+                    // left one of the scene's own running after `on_exit`.
                     let scene_len = self.systems.len().saturating_sub(tail);
-                    let new_scene_len = scene_len.saturating_sub(owned);
-                    // Drain the popped scene's range: [new_scene_len..scene_len]
-                    self.systems.drain(new_scene_len..scene_len);
-                    self.system_meta.drain(new_scene_len..scene_len);
-                    // Remove indices that no longer refer to valid scene systems after Pop.
-                    // We keep only indices in [0, new_scene_len): those belong to the
-                    // scene that remains on the stack and are still valid.
-                    //
-                    // Why `new_scene_len` and NOT `new_scene_len + tail`:
-                    // The drain above removed [new_scene_len..scene_len].  A panicked index
-                    // equal to `new_scene_len` would survive `i < new_scene_len + tail` (since
-                    // new_scene_len < new_scene_len + tail), but after the drain that index
-                    // now aliases the builtin tail (HierarchySystem at new_scene_len),
-                    // permanently skipping GlobalTransform propagation for all later frames.
-                    // Dropping tail indices here is intentional: they get a clean retry after
-                    // a scene change, consistent with reload_scene which clears the full set.
-                    self.panicked_systems.retain(|&i| i < new_scene_len);
+                    let removed: Vec<usize> = (0..scene_len)
+                        .filter(|&i| self.system_meta[i].owner == token)
+                        .collect();
+                    for &i in removed.iter().rev() {
+                        self.systems.remove(i);
+                        self.system_meta.remove(i);
+                    }
+                    let new_scene_len = scene_len - removed.len();
+                    // Panicked indices: a removed system's entry goes; a surviving scene-portion
+                    // system's index shifts down past the removed ones; tail indices are dropped
+                    // for a clean retry after a scene change, consistent with `reload_scene`.
+                    let shifted: Vec<usize> = self
+                        .panicked_systems
+                        .iter()
+                        .filter(|&&i| i < scene_len && !removed.contains(&i))
+                        .map(|&i| i - removed.iter().filter(|&&r| r < i).count())
+                        .filter(|&i| i < new_scene_len)
+                        .collect();
+                    self.panicked_systems.clear();
+                    self.panicked_systems.extend(shifted);
                     // Rebuild the display PanickedSystems resource based on the remaining indices.
                     let names: Vec<String> = self
                         .panicked_systems
@@ -252,6 +276,12 @@ impl App {
                 }
             }
         }
+    }
+
+    fn next_token(&mut self) -> u64 {
+        let t = self.next_scene_token;
+        self.next_scene_token += 1;
+        t
     }
 }
 

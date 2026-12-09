@@ -439,9 +439,9 @@ impl App {
                     let text_scale = self
                         .world
                         .resource::<crate::resources::DisplayScaleFactor>()
-                        .map(|s| s.0)
-                        .unwrap_or(1.0)
-                        .max(1.0);
+                        .copied()
+                        .unwrap_or_default()
+                        .render_scale();
                     let text_lb = self
                         .world
                         .resource::<crate::resources::Letterbox>()

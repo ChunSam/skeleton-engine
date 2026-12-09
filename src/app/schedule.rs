@@ -107,7 +107,12 @@ impl App {
         // Insert before the permanent tail built-ins so their indices stay highest.
         let insert_at = self.systems.len().saturating_sub(self.builtin_tail_count);
         self.systems.insert(insert_at, Box::new(system));
-        self.system_meta.insert(insert_at, config);
+        // The App owns it even when called from inside a scene's lifetime; a scene registers
+        // through its `SystemRegistrar`.
+        self.system_meta.insert(
+            insert_at,
+            crate::ecs::schedule::SystemConfig { owner: 0, ..config },
+        );
         self.schedule_dirty = true;
     }
 
@@ -247,11 +252,7 @@ impl App {
             // Logical size = the authored canvas attributes captured in finish_init (stable
             // across scene resets, unlike WindowConfig). render scale = buffer / logical.
             let logical_w = super::WASM_LOGICAL_SIZE.with(|c| c.get()).0;
-            if logical_w >= 1 {
-                (gpu.config.width as f32 / logical_w as f32).max(1.0)
-            } else {
-                1.0
-            }
+            super::window::web_render_scale(gpu.config.width, logical_w)
         };
 
         // In Docked mode the game camera and screen-space UI must see the central
@@ -516,8 +517,7 @@ impl App {
                 .world
                 .resource::<Camera>()
                 .and_then(|cam| cam.follow_entity)
-                .and_then(|e| self.world.get::<crate::components::Transform>(e))
-                .map(|t| t.position);
+                .and_then(|e| follow_position(&self.world, e));
             let viewport = self
                 .world
                 .resource::<ViewportSize>()
@@ -661,12 +661,60 @@ impl App {
                     sr.load_texture_from_image(&gpu.device, &gpu.queue, path, asset);
                 }
             }
-            // Update LoadProgress.loaded
+            // Update LoadProgress.loaded — only for loads it counted, so a load started before a
+            // scene reset cannot push `loaded` past the new scene's `total`.
+            let counted = async_completed
+                .iter()
+                .filter(|(path, _)| self.load_progress_pending.remove(path))
+                .count();
             if let Some(prog) = self.world.resource_mut::<LoadProgress>() {
-                prog.loaded += async_completed.len();
+                prog.loaded += counted;
             }
         }
         self.upload_asset_server_images_to_gpu();
+    }
+}
+
+/// Where the camera should follow `e` to: its **world** position. `Transform.position` is local,
+/// so a child at `(10, 0)` under a parent at `(1000, 0)` used to be followed to `(10, 0)`. The
+/// composed `GlobalTransform` is used when the hierarchy has one, else the local `Transform` (a
+/// root's local position is its world position).
+fn follow_position(world: &crate::ecs::World, e: crate::ecs::Entity) -> Option<glam::Vec2> {
+    world
+        .get::<crate::hierarchy::GlobalTransform>(e)
+        .map(|g| g.position)
+        .or_else(|| {
+            world
+                .get::<crate::components::Transform>(e)
+                .map(|t| t.position)
+        })
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::follow_position;
+    use crate::components::Transform;
+    use crate::ecs::World;
+    use glam::Vec2;
+
+    #[test]
+    fn the_camera_follows_a_child_to_its_world_position() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        world.add_component(
+            parent,
+            Transform::new(Vec2::new(1000.0, 0.0), Vec2::ONE, 0.0),
+        );
+        let child = world.spawn();
+        world.add_component(child, Transform::new(Vec2::new(10.0, 0.0), Vec2::ONE, 0.0));
+        crate::hierarchy::attach(&mut world, child, parent);
+        let root = world.spawn();
+        world.add_component(root, Transform::new(Vec2::new(5.0, 6.0), Vec2::ONE, 0.0));
+        let mut hierarchy = crate::hierarchy::HierarchySystem::default();
+        crate::ecs::System::run(&mut hierarchy, &mut world, 0.0);
+
+        assert_eq!(follow_position(&world, child), Some(Vec2::new(1010.0, 0.0)));
+        assert_eq!(follow_position(&world, root), Some(Vec2::new(5.0, 6.0)));
     }
 }
 
