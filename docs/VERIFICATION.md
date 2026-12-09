@@ -486,6 +486,17 @@ has ever moved — and it reads exactly like a side that works.** Two cases from
 The procedure this implies: for every clause of a check, name a sabotage that flips **that clause and
 not the others**, and if you cannot make one fire, say so in the comment rather than assuming it holds.
 
+### A sabotage restored from a backup can leave the sabotaged binary in place
+
+2026-12-09, group 1 of the subsystem review. A sabotage script did `cp file file.bak`, wrote the
+sabotage, ran the test, then `mv file.bak file`. The restored source was byte-identical, but its
+**mtime was the backup's**, older than the sabotaged build. `cargo` decides whether to rebuild by
+mtime, so it kept the sabotaged lib-test binary. The next `verify.sh` failed a test that passed
+moments earlier, on code that was correct. It looked like a flaky regression.
+
+After any restore-from-backup, `touch` the restored files before trusting a test run. Restoring by
+writing the original contents (which gives a fresh mtime) avoids the problem.
+
 ### A sabotage that fails the wrong check has not verified anything
 
 Phase 5's networked selftest (2026-08-21) ran **13 sabotages against 7 checks** and every one turned

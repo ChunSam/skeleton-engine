@@ -112,6 +112,114 @@ pub fn save_path(app_name: &str, file: &str) -> PathBuf {
     }
 }
 
+/// Replaces `path` with `bytes` so that a reader — or the next launch after a crash — sees either
+/// the whole old file or the whole new one, never a truncated mix.
+///
+/// The bytes go to a staging file **beside** `path` (same directory, so the final `rename` stays
+/// on one filesystem and is atomic), are flushed with `sync_all`, and only then renamed over the
+/// target. On any error the staging file is removed and the target is untouched.
+///
+/// The staging name is unique per call: `<file>.<pid>.<n>.tmp`. A fixed `<file>.tmp` used to be
+/// shared by every writer of that path, so two concurrent saves of one slot could rename each
+/// other's half-written file into place, and an unrelated `<file>.tmp` the user owned was
+/// overwritten and then renamed away.
+///
+/// A crash between staging and rename leaves a `<file>.<pid>.<n>.tmp` behind. Each successful
+/// write sweeps files of exactly that shape for the same target **once they are older than
+/// [`STALE_STAGING`]**, so debris does not pile up the way a fixed name used to prevent, while a
+/// concurrent writer's fresh staging file is left alone. A plain `<file>.tmp` is never touched.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    write_atomic_via(path, bytes, &staging_path(path), |f, b| f.write_all(b))?;
+    sweep_stale_staging(path);
+    Ok(())
+}
+
+/// How old a staging file must be before a later write may sweep it. A write stages and renames
+/// in well under a second, so ten minutes leaves every normally running writer alone. A writer
+/// stalled longer than that between staging and rename loses its staging file: its rename fails
+/// and it reports an error, with the target intact. A user-made file that happens to be named
+/// exactly `<file>.<digits>.<digits>.tmp` and is older than this is deleted.
+#[cfg(not(target_arch = "wasm32"))]
+const STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Best-effort removal of earlier `<file>.<pid>.<n>.tmp` staging files for `path` that are older
+/// than [`STALE_STAGING`].
+#[cfg(not(target_arch = "wasm32"))]
+fn sweep_stale_staging(path: &Path) {
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        let stem = file
+            .strip_prefix(prefix.as_str())
+            .and_then(|rest| rest.strip_suffix(".tmp"));
+        let stale = || {
+            entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= STALE_STAGING)
+        };
+        if stem.is_some_and(is_staging_stem) && stale() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// `"<digits>.<digits>"` — the middle of a name [`staging_path`] produces.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_staging_stem(stem: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    matches!(stem.split_once('.'), Some((pid, n)) if digits(pid) && digits(n))
+}
+
+/// A staging path unique to this process and call; see [`write_atomic`].
+#[cfg(not(target_arch = "wasm32"))]
+fn staging_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{}.{n}.tmp", std::process::id()));
+    PathBuf::from(name)
+}
+
+/// [`write_atomic`] with the staging path and the byte writer supplied, so a test can make the
+/// staging fail on purpose — at creation, part-way through the bytes, or at the rename — and
+/// check the target survives.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_atomic_via(
+    path: &Path,
+    bytes: &[u8],
+    tmp: &Path,
+    write: impl FnOnce(&mut fs::File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let staged = (|| {
+        let mut f = fs::File::create(tmp)?;
+        write(&mut f, bytes)?;
+        f.sync_all()
+    })();
+    if let Err(e) = staged.and_then(|()| fs::rename(tmp, path)) {
+        // Best effort: the staging file may not exist (create failed) — that is fine.
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Creates the directory, serializes data to RON, encrypts with AEAD, and writes the file.
 ///
 /// Uses [`SaveKey::DEFAULT`] for backwards compatibility. Prefer [`save_with_key`]
@@ -142,13 +250,8 @@ pub fn save_with_key<T: Serialize>(path: &Path, data: &T, key: SaveKey) -> Resul
         //
         // `fs::rename` is atomic within a filesystem on POSIX and on Windows (`MoveFileEx`
         // replace semantics), so a reader sees either the whole old file or the whole new one.
-        // The temp name APPENDS rather than replacing the extension, so `save.ron` stages
-        // through `save.ron.tmp` and cannot collide with a differently-suffixed sibling.
-        let mut tmp = path.as_os_str().to_os_string();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        fs::write(&tmp, encrypted)?;
-        fs::rename(&tmp, path)?;
+        // See [`write_atomic`] for how the staging file is named.
+        write_atomic(path, &encrypted)?;
         Ok(())
     }
     // wasm: localStorage holds strings → hex-encode the binary AEAD blob.
@@ -200,7 +303,10 @@ pub fn write_ron<T: Serialize>(path: &Path, data: &T) -> Result<(), SaveError> {
         }
         let text = ron::ser::to_string_pretty(data, ron::ser::PrettyConfig::default())
             .map_err(|e| SaveError::Ron(e.to_string()))?;
-        fs::write(path, text)?;
+        // Scenes, prefabs and data tables are authored content: an in-place `fs::write` that
+        // fails after truncating (disk full, killed editor) used to leave a partial file and no
+        // previous version. Stage and rename, exactly like a player save.
+        write_atomic(path, text.as_bytes())?;
         Ok(())
     }
     // wasm: persist the RON text to localStorage, keyed by the path string.

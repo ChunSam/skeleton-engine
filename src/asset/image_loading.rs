@@ -15,6 +15,9 @@ impl AssetServer {
     /// Loads an image and returns a handle. Returns the cached handle if the same path is loaded again.
     ///
     /// On failure a magenta (1×1) fallback texture is used; check the result via `load_state()`.
+    /// A failure stays cached — requesting the path again does not re-read it, so a game that
+    /// asks for a missing image every frame costs nothing. Call
+    /// [`retry_failed_image`](Self::retry_failed_image) to try again.
     pub fn load_image(&mut self, path: impl AsRef<Path>) -> Handle<ImageAsset> {
         let key = asset_key(path.as_ref());
         if let Some(&id) = self.path_to_id.get(&key) {
@@ -32,39 +35,91 @@ impl AssetServer {
             let (asset, state) = decode_image_with_state(&key);
             self.images.insert(id, asset);
             self.image_load_states.insert(id, state);
+            self.watch_if_loaded(id, &key);
         }
 
         #[cfg(target_arch = "wasm32")]
         {
             self.images.insert(id, magenta_fallback());
             self.image_load_states.insert(id, AssetLoadState::Loading);
-            spawn_image_fetch_wasm(id, key.to_string());
+            spawn_image_fetch_wasm(id, key.to_string(), self.wasm_completions.clone());
         }
 
-        // Only watch paths that loaded successfully — `notify` cannot watch non-existent
-        // paths on macOS/Linux, and silently failing to register would mean a later
-        // file-create never triggers a reload. Skip the watch on failure; the image
-        // can be re-requested explicitly when the file is known to exist.
-        #[cfg(not(target_arch = "wasm32"))]
-        if matches!(
-            self.image_load_states.get(&id),
-            Some(AssetLoadState::Loaded)
-        ) {
-            // Watch the resolved file (the one that exists under the asset root), and map its key
-            // back to the logical image key so a change reloads under `path_to_id`'s key. In a
-            // packaged / foreign-cwd layout the logical path is not watchable; the resolved one is.
-            let resolved = crate::asset_path::resolve(&*key);
-            if let Some(ref mut w) = self._watcher {
-                let _ = w.watch(&resolved, RecursiveMode::NonRecursive);
-            }
-            self.watched_resolved_to_logical
-                .insert(asset_key(&resolved), Arc::clone(&key));
-        }
         Handle {
             id,
             path: key,
             _marker: PhantomData,
         }
+    }
+
+    /// Whether the image `id` finished loading with a failure (so a new request should retry it).
+    pub(super) fn is_failed(&self, id: AssetId) -> bool {
+        matches!(
+            self.image_load_states.get(&id),
+            Some(AssetLoadState::Failed(_))
+        )
+    }
+
+    /// Loads a **failed** image again, under the same handle and key. Returns `false` (and does
+    /// nothing) when the handle is unknown or did not fail.
+    ///
+    /// A failure is cached on purpose — see [`load_image`](Self::load_image) — so before this a
+    /// file repaired on disk, or a web fetch that failed once on a flaky connection, served magenta
+    /// for the rest of the session. The retry reads the handle's own key, so a file created after
+    /// the first attempt is found even though its path would now canonicalize differently.
+    ///
+    /// Native decodes synchronously; on success the key is queued for the GPU re-upload `App`
+    /// already does for hot reloads. On wasm the image is fetched again and arrives through the
+    /// normal async completion path (state `Loading` until then).
+    pub fn retry_failed_image(&mut self, handle: &Handle<ImageAsset>) -> bool {
+        let id = handle.id;
+        if !self.is_failed(id) {
+            return false;
+        }
+        let key = Arc::clone(&handle.path);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (asset, state) = decode_image_with_state(&key);
+            let loaded = matches!(state, AssetLoadState::Loaded);
+            self.images.insert(id, asset);
+            self.image_load_states.insert(id, state);
+            if loaded {
+                self.watch_if_loaded(id, &key);
+                self.refreshed.push(key.to_string());
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.image_load_states.insert(id, AssetLoadState::Loading);
+            spawn_image_fetch_wasm(id, key.to_string(), self.wasm_completions.clone());
+        }
+        true
+    }
+
+    /// Registers the hot-reload watch for an image that loaded successfully.
+    ///
+    /// Only loaded images are watched — `notify` cannot watch non-existent paths on macOS/Linux,
+    /// and silently failing to register would mean a later file-create never triggers a reload.
+    /// A failed image is retried with [`retry_failed_image`](Self::retry_failed_image) instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn watch_if_loaded(&mut self, id: AssetId, key: &Arc<str>) {
+        if !matches!(
+            self.image_load_states.get(&id),
+            Some(AssetLoadState::Loaded)
+        ) {
+            return;
+        }
+        // Watch the resolved file (the one that exists under the asset root), and map its key
+        // back to the logical image key so a change reloads under `path_to_id`'s key. In a
+        // packaged / foreign-cwd layout the logical path is not watchable; the resolved one is.
+        let resolved = crate::asset_path::resolve(&**key);
+        if let Some(ref mut w) = self._watcher {
+            let _ = w.watch(&resolved, RecursiveMode::NonRecursive);
+        }
+        self.watched_resolved_to_logical
+            .insert(asset_key(&resolved), Arc::clone(key));
     }
 
     /// Registers an image already in memory under `key`, returning a handle — **no file is read**.
@@ -170,32 +225,54 @@ impl AssetServer {
     }
 }
 
+/// Why a decode failed: which step (`"image file read failed"` / `"image decode failed"`) and
+/// the underlying error. Kept apart so both historical message shapes survive unchanged.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct DecodeError {
+    kind: &'static str,
+    detail: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.kind, self.detail)
+    }
+}
+
+/// Reads and decodes `path` (resolved against the asset root) without recording anything.
+///
+/// Whether a failure *is* a reportable load failure depends on the caller — an initial load
+/// records it, a hot reload only warns (see [`AssetServer::reload_images`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn try_decode_image(path: &str) -> Result<ImageAsset, DecodeError> {
+    // Resolved only for the read; `path` remains the asset's key and handle path.
+    let bytes = std::fs::read(crate::asset_path::resolve(path)).map_err(|e| DecodeError {
+        kind: "image file read failed",
+        detail: e.to_string(),
+    })?;
+    let img = image::load_from_memory(&bytes).map_err(|e| DecodeError {
+        kind: "image decode failed",
+        detail: e.to_string(),
+    })?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok(ImageAsset {
+        data: Arc::new(rgba.into_raw()),
+        width: w,
+        height: h,
+    })
+}
+
+/// An initial load: decode, and on failure record it (panicking in strict mode) and fall back to
+/// magenta.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn decode_image_with_state(path: &str) -> (ImageAsset, AssetLoadState) {
-    // Resolved only for the read; `path` remains the asset's key and handle path.
-    match std::fs::read(crate::asset_path::resolve(path)) {
-        Ok(bytes) => match image::load_from_memory(&bytes) {
-            Ok(img) => {
-                let rgba = img.to_rgba8();
-                let (w, h) = rgba.dimensions();
-                (
-                    ImageAsset {
-                        data: Arc::new(rgba.into_raw()),
-                        width: w,
-                        height: h,
-                    },
-                    AssetLoadState::Loaded,
-                )
-            }
-            Err(e) => {
-                let msg = format!("image decode failed '{path}': {e}");
-                crate::asset_path::record_failure(path, format!("image decode failed: {e}"));
-                (magenta_fallback(), AssetLoadState::Failed(msg))
-            }
-        },
+    match try_decode_image(path) {
+        Ok(asset) => (asset, AssetLoadState::Loaded),
         Err(e) => {
-            let msg = format!("image file read failed '{path}': {e}");
-            crate::asset_path::record_failure(path, format!("image file read failed: {e}"));
+            crate::asset_path::record_failure(path, &e);
+            let msg = format!("{} '{path}': {}", e.kind, e.detail);
             (magenta_fallback(), AssetLoadState::Failed(msg))
         }
     }

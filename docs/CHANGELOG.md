@@ -4,6 +4,48 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.160.0
+
+### Saves, assets and data tables stop losing or misreading files
+
+Fixes the eleven fix-now rows of the 2026-12-08 save/asset/data review (group 1 in
+`docs/NEXT_WORK.md`), revised after a second review of the first fix.
+
+- **Writes are atomic everywhere.** `write_ron` (scenes, prefabs) and `DataTable::save` used to
+  write in place, so a failure after truncation left a partial file. Every writer now stages
+  beside the target, `sync_all`s, and renames, cleaning up its staging file on any error. The
+  staging name is unique per call (`<file>.<pid>.<n>.tmp`), so concurrent saves of one slot no
+  longer share a file, and a user's own `<file>.tmp` is never touched. A successful write sweeps
+  staging debris of that exact shape once it is over ten minutes old, leaving a live writer's
+  fresh file alone.
+- **A pinned asset root is the only root.** A miss under `set_asset_root` returned the bare
+  relative path, which the read then found in the working directory. An image cache key also
+  canonicalized a working-directory copy, which then bypassed the root. A key is now the
+  canonical path of the file resolution picks. `DataTable::save` writes the file its load read.
+- **New: `AssetServer::retry_failed_image`.** A failed image is still cached, so a game that
+  requests a missing image every frame costs nothing. The new call loads it again under the
+  same handle and queues the key for the GPU re-upload `App` already does for hot reloads. On
+  wasm it re-fetches.
+- **A failed hot reload keeps the last good image**, and only warns. It is kept out of the GPU
+  re-read too, so it no longer panics in strict mode or puts magenta on screen.
+- **On wasm each `AssetServer` owns its fetch completions.** The queue used to be shared per
+  thread, so one server could drain another's results.
+- **Bad data no longer hangs or panics.** `hierarchy::attach` refuses any edge that would close a
+  cycle, which also covers scene files whose `parent` tags form a loop. `TextureAtlas::uv_rect`
+  computes the tile count in `u64`.
+- `RonRegistry::insert` drops a previous file binding, so editing the old file no longer
+  reloads over the inserted value.
+
+Every new native test was seen to fail with its fix reverted. The pinned-root behaviour has an
+end-to-end integration test (`tests/pinned_asset_root.rs`) that moves the working directory.
+**Not run:** the wasm changes (per-server completions, re-fetch on retry) only compile here, and
+no GPU or browser check exercised the re-upload paths. **Known residuals:** `App` still re-reads a
+hot-reloaded image from disk for the GPU, so a file truncated between the CPU decode and that
+read still records a failure there: a panic in strict mode, magenta on screen otherwise. The
+staging sweep goes by name shape and age, so a writer stalled over ten minutes between staging
+and rename gets an error (target intact), and a user file named exactly
+`<file>.<digits>.<digits>.tmp` and over ten minutes old is deleted.
+
 ## 0.159.6
 
 ### Editor costs measured and bounded
