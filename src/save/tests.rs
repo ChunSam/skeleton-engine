@@ -1,5 +1,6 @@
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Settings {
@@ -522,14 +523,15 @@ fn versioned_with_key_roundtrip_and_wrong_key_fails() {
 /// and has nothing to fall back to. The player's progress is gone.
 ///
 /// A unit test cannot kill the process mid-write, so this pins the observable half of the
-/// mechanism: the staging file is used and cleaned up, and a **stale** staging file left behind by
-/// an earlier crashed run is overwritten rather than appended to or tripped over.
+/// mechanism: no staging file is left behind, and a **stale** staging file left by an earlier
+/// crashed run (`<file>.<pid>.<n>.tmp`, see `write_atomic`) is swept rather than tripped over or
+/// left to pile up.
 #[test]
 fn save_stages_through_a_temp_file_and_leaves_none_behind() {
     let dir = unique_test_dir();
     let path = dir.join("progress.ron");
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
+    tmp_os.push(".4242.7.tmp");
     let tmp = PathBuf::from(tmp_os);
 
     let first = Settings {
@@ -539,13 +541,27 @@ fn save_stages_through_a_temp_file_and_leaves_none_behind() {
     };
     save(&path, &first).expect("save should succeed");
     assert!(path.exists(), "target save must exist");
-    assert!(
-        !tmp.exists(),
-        "the staging file must be renamed away, not left behind: {tmp:?}"
+    let leftovers = fs::read_dir(&dir).unwrap().count();
+    assert_eq!(
+        leftovers, 1,
+        "the staging file must be renamed away, not left behind"
     );
 
-    // Simulate the debris of an earlier run that died between write and rename.
+    // Simulate the debris of an earlier run that died between write and rename — an hour old —
+    // next to a *fresh* staging file, which is what a concurrent writer's in-flight file looks
+    // like and must survive the sweep.
     fs::write(&tmp, b"garbage from a crashed run").expect("seed stale temp");
+    let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(&tmp)
+        .unwrap()
+        .set_modified(an_hour_ago)
+        .unwrap();
+    let mut live_os = path.as_os_str().to_os_string();
+    live_os.push(".4243.0.tmp");
+    let live = PathBuf::from(live_os);
+    fs::write(&live, b"a concurrent writer, mid-flight").unwrap();
 
     let second = Settings {
         sfx: 0.9,
@@ -555,7 +571,11 @@ fn save_stages_through_a_temp_file_and_leaves_none_behind() {
     save(&path, &second).expect("save must succeed despite a stale staging file");
     assert!(
         !tmp.exists(),
-        "a stale staging file must be consumed by the rename, not left behind"
+        "a stale staging file must be swept by the next save, not left behind"
+    );
+    assert!(
+        live.exists(),
+        "a fresh staging file may belong to a live writer: keep it"
     );
     let loaded: Settings = load(&path).expect("load should succeed");
     assert_eq!(
@@ -564,4 +584,145 @@ fn save_stages_through_a_temp_file_and_leaves_none_behind() {
     );
 
     fs::remove_dir_all(&dir).ok();
+}
+
+/// A write that fails part-way must leave the previous file exactly as it was. The failure is
+/// forced by making the staging path a directory, so `File::create` on it errors — the same
+/// position as a disk filling up after truncation, without needing a full disk.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_write_leaves_the_previous_file_intact() {
+    let dir = unique_test_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("level.ron");
+    fs::write(&path, "previous").unwrap();
+    let blocked = dir.join("staging-is-a-directory");
+    fs::create_dir_all(&blocked).unwrap();
+
+    let result = write_atomic_via(&path, b"next", &blocked, |f, b| f.write_all(b));
+    let after = fs::read_to_string(&path).unwrap();
+    fs::remove_dir_all(&dir).ok();
+
+    assert!(result.is_err(), "the staging write must fail in this setup");
+    assert_eq!(
+        after, "previous",
+        "a failed write must not touch the target"
+    );
+}
+
+/// `write_ron` (scenes, prefabs) and `save` (player saves) both stage through a name unique to the
+/// call, so a file the user happens to own at `<name>.tmp` survives, and no staging file is left.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn saving_never_touches_a_sibling_tmp_file_and_leaves_no_staging_file() {
+    let dir = unique_test_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let scene = dir.join("scene.ron");
+    let slot = dir.join("slot.sav");
+    fs::write(dir.join("scene.ron.tmp"), "mine").unwrap();
+    fs::write(dir.join("slot.sav.tmp"), "mine too").unwrap();
+    let data = Settings {
+        sfx: 0.1,
+        music: 0.2,
+        hi_score: 3,
+    };
+
+    write_ron(&scene, &data).expect("write_ron");
+    save(&slot, &data).expect("save");
+
+    let sibling_scene = fs::read_to_string(dir.join("scene.ron.tmp")).unwrap();
+    let sibling_slot = fs::read_to_string(dir.join("slot.sav.tmp")).unwrap();
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let reread: Settings = read_ron(&scene).unwrap();
+    fs::remove_dir_all(&dir).ok();
+
+    assert_eq!(sibling_scene, "mine");
+    assert_eq!(sibling_slot, "mine too");
+    assert_eq!(
+        names,
+        ["scene.ron", "scene.ron.tmp", "slot.sav", "slot.sav.tmp"],
+        "no staging file may be left behind"
+    );
+    assert_eq!(reread, data);
+}
+
+/// Every authored-content writer replaces the file (a new inode, via rename) rather than
+/// rewriting it in place (same inode, truncated first). In-place is what lost a scene when the
+/// disk filled mid-write; this is the observable difference a unit test can see.
+#[cfg(unix)]
+#[test]
+fn content_writers_replace_the_file_instead_of_rewriting_it() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = unique_test_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let scene = dir.join("scene.ron");
+    let table_path = dir.join("table.ron");
+    fs::write(&scene, "()").unwrap();
+    fs::write(&table_path, "[(a: 1)]").unwrap();
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    let (scene_before, table_before) = (ino(&scene), ino(&table_path));
+
+    write_ron(&scene, &1u8).unwrap();
+    let mut table = crate::DataTable::load(&table_path.to_string_lossy()).unwrap();
+    table.save().unwrap();
+    let (scene_after, table_after) = (ino(&scene), ino(&table_path));
+    fs::remove_dir_all(&dir).ok();
+
+    assert_ne!(scene_before, scene_after, "write_ron must stage and rename");
+    assert_ne!(
+        table_before, table_after,
+        "DataTable::save must stage and rename"
+    );
+}
+
+/// The other failure position: the staging file is complete but the rename fails (here the
+/// target is a non-empty directory). The staging file must be cleaned up, not left as debris.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_rename_removes_its_staging_file() {
+    let dir = unique_test_dir();
+    let target = dir.join("occupied");
+    fs::create_dir_all(target.join("inside")).unwrap();
+    let tmp = dir.join("occupied.1.0.tmp");
+
+    let result = write_atomic_via(&target, b"bytes", &tmp, |f, b| f.write_all(b));
+    let leftover = tmp.exists();
+    fs::remove_dir_all(&dir).ok();
+
+    assert!(
+        result.is_err(),
+        "renaming over a non-empty directory must fail"
+    );
+    assert!(!leftover, "the staging file must not be left behind");
+}
+
+/// A failure part-way through the bytes (disk full after a prefix) must neither rename the
+/// partial staging file into place nor leave it behind.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_that_fails_part_way_never_reaches_the_target() {
+    let dir = unique_test_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("level.ron");
+    fs::write(&path, "previous").unwrap();
+    let tmp = dir.join("level.ron.1.0.tmp");
+
+    let result = write_atomic_via(&path, b"the whole new level", &tmp, |f, b| {
+        f.write_all(&b[..4])?;
+        Err(io::Error::other("disk full"))
+    });
+    let after = fs::read_to_string(&path).unwrap();
+    let leftover = tmp.exists();
+    fs::remove_dir_all(&dir).ok();
+
+    assert!(result.is_err());
+    assert_eq!(
+        after, "previous",
+        "a partial write must not be renamed into place"
+    );
+    assert!(!leftover, "the partial staging file must be removed");
 }

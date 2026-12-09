@@ -27,10 +27,13 @@ impl TextureAtlas {
         if self.cols == 0 || self.rows == 0 {
             return UvRect::FULL;
         }
-        let total = self.cols * self.rows;
-        let index = if total == 0 { 0 } else { index % total };
-        let col = index % self.cols;
-        let row = index / self.cols;
+        // In u64: `cols * rows` overflows u32 from 65,536 × 65,536 — a debug panic, and in
+        // release a wrap to 0 that the old `total == 0` guard turned into "every index is tile 0".
+        // The quotient fits back in u32 because the wrapped index is below `cols * rows`.
+        let total = u64::from(self.cols) * u64::from(self.rows);
+        let index = u64::from(index) % total;
+        let col = (index % u64::from(self.cols)) as u32;
+        let row = (index / u64::from(self.cols)) as u32;
         UvRect::from_grid(col, row, self.cols, self.rows)
     }
 
@@ -119,6 +122,26 @@ mod tests {
 
         assert_eq!(atlas.uv_rect(5), UvRect::from_grid(1, 1, 4, 2));
         assert_eq!(atlas.uv_rect(9), UvRect::from_grid(1, 0, 4, 2));
+    }
+
+    #[test]
+    fn a_grid_whose_tile_count_overflows_u32_still_maps_indices() {
+        // 65,536 × 65,536 = 2^32: in u32 this panicked in debug and wrapped to 0 in release,
+        // where the zero guard sent every index to tile 0.
+        let atlas = TextureAtlas {
+            handle: handle(),
+            cols: 65_536,
+            rows: 65_536,
+        };
+
+        assert_eq!(
+            atlas.uv_rect(65_537),
+            UvRect::from_grid(1, 1, 65_536, 65_536)
+        );
+        assert_eq!(
+            atlas.uv_rect(u32::MAX),
+            UvRect::from_grid(65_535, 65_535, 65_536, 65_536)
+        );
     }
 
     #[test]

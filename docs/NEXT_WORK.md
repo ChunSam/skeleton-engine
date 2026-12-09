@@ -232,8 +232,9 @@ The 2026-09-01 timing review records a lost list, not actionable items.
 `plans/2026-12-08-subsystem-review-plan.md`. Filed below, one section per group (fix-now /
 backlog): 1 save/asset/data 11/6, 2 app core 16/4, 3 network 6/6, 4 input 5/10, 5
 physics/collision 3/10, 6 map/pathing 2/12, 7 game logic 3/12, 8 animation 2/11, 9 effects +
-leftovers 3/9 — **51 fix-now, 80 backlog, all read-derived.** The read phase is complete; fixing
-has not started. Two pairs overlap across groups (hierarchy cycles: 1 + 2; egui key release: 2 + 4).
+leftovers 3/9 — **51 fix-now, 80 backlog, all read-derived.** The read phase is complete. **Group 1's 11 fix-now rows closed in v0.160.0**,
+which also closes group 2's `hierarchy::attach` cycle row (the two overlapped); the other overlap is
+egui key release (groups 2 + 4).
 
 **The 2026-09-11 audio review closed in v0.159.5, all 9 rows**, including the measured crossfade
 fix; the later channel-transition analysis finding is fixed too. The editor continuation
@@ -260,7 +261,7 @@ did not fix*, not as a queue that has to be drained.
 | ~~**`NETPLAY_SELFTEST` check 6 is flaky** — the contested pickup~~ | **DONE v0.155.1 — and the row's own two candidate causes were both wrong.** It named "the claim never reached the server" or "its distance validation refused a legitimate one"; the answer was that the client never *sent* one. The check stages its contested moment by writing `prediction.pos` directly, which no input backs, and the frame drains the network — and `reconcile`, which overwrites `prediction.pos` wholesale — **before** `pump_claims`. ~83 ms between snapshots against a ~16 ms frame put the erasure at roughly one teleport in five. Claims are now pumped at the staged instant, which is what the comment above already said was happening. ⚠️ A second flake was one slow machine away: `try_claim` measures from the server's copy of the ship, which was **76.5** and **96.7** px from the pickup against a reach of **120** — 23 px of margin on a legitimate claim. `APPROACH` 70 → 40 roughly doubled it — ⚠️ **superseded by v0.155.2, which put it back to 70.** Narrowing the approach bought the server margin out of the *client* one (16 px of frame travel against 46, i.e. one ~35 ms iteration), which is a second flake of the opposite shape. The ships now hold still for `SETTLE` ≈ 4 snapshots instead, so the server's copy catches up and both margins end up wider than either setting gave. ⚠️ **The first probe hid the bug** (65 clean runs with a server-side `eprintln!`; the failure returned on run 17 of 25 once it was reverted) — that lesson is in `docs/VERIFICATION.md` § *A probe that changes timing…*, along with why counting clean runs proved nothing and forcing the race did. |
 | **Last-seen eviction helper** (`RemoteEntities` #5) | **Back to n=1 as of 2026-08-21** — `netplay_game` implements exactly this shape (`last_seen: HashMap<NetId, f64>` + `AOI_EVICT_SECS`, `evict_stale` in `examples/netplay_game/netplay_game.rs`), so the gate is reachable again and the row is once more waiting on a **2nd** call site, the same bar that held `SnapshotBuffer`. It read n=0 from 2026-08-19, when its one call site went with the examples tree. ⚠️ The rebuild plan *predicted* this — "**Bonus:** AOI streaming restores the `RemoteEntities` last-seen eviction gate" — and the row still went stale for a day, because phase 5a updated the sections it was editing and not the one a different section had forecast. A row that names its own trigger does not update itself. Historical detail — `salvage_run`'s AOI streaming produces **removal-by-omission**: the server never sends a `Bye`, an entity just stops appearing in snapshots, so the client infers eviction from `last_seen` + timeout. Candidate shape (`touch(key, t)` / `expired(now - timeout) -> Vec<K>`) is written up in `docs/REMOTE_ENTITIES_DESIGN.md` § *5th example*, **flagged not built**. Surfaced here 2026-08-10 because that doc was its only home — the four sibling verdicts in the same section all resolved to *keep minimal / zero engine change*, and this is the one that did not. |
 
-### Open — the 2026-12-08 save/asset/data review (group 1)
+### Fix-now closed in v0.160.0 — the 2026-12-08 save/asset/data review (group 1)
 
 Group 1 of `plans/2026-12-08-subsystem-review-plan.md`: **17 files / 5,664 lines**, read in full,
 tests included, by one read-only Codex pass (`gpt-6-astra`, medium) — `src/save/`, `save.rs`,
@@ -271,6 +272,46 @@ first fix ships**, per `subsystem-review` rule 7.
 ⚠️ **Every row is read-derived; none was reproduced.** No test, gate, browser job or sabotage ran.
 Six were re-read against the code by a second session and hold as written — marked *(re-read)*.
 The rest are one reader's claim. Re-derive each before fixing it: a filed diagnosis is a hypothesis.
+
+**Fix now — wrong behaviour (11) — all closed in v0.160.0.** Each native fix has a regression test
+that was seen to fail with the fix reverted, and each sabotage was restored byte-for-byte. A
+read-only Codex review of the first fix found six real gaps, all addressed before release:
+
+- A failed hot reload was still re-read for the GPU, so it still panicked in strict mode.
+- A successful retry left the GPU's cached magenta on screen.
+- Automatic retry-on-request made a per-frame request for a missing file re-read the disk every
+  frame. It became the explicit `retry_failed_image`.
+- The staging sweep could delete a live writer's file. It now sweeps only debris over ten
+  minutes old.
+- Two spellings of one shadowed path got two keys.
+- The thread-local wasm queue kept completions for dropped servers.
+
+Two rows were settled differently from how they were filed. The pinned-root row's open decision
+was resolved by `set_asset_root`'s own doc ("a miss is a miss rather than quietly falling back to
+the working directory"), so it was a bug. The staging-name fix had to keep the property an
+existing test pinned: stale debris does not accumulate.
+
+A second Codex pass confirmed those and found two regressions in the revision, both fixed:
+
+- A pinned root without the image still keyed it by the working-directory copy.
+- A queued retry refresh could re-add a key whose hot reload had just failed.
+
+It also asked for a true part-way-write test, which was added.
+
+**Known residuals, accepted:**
+
+- `App` still re-reads a reloaded image from disk for the GPU (`textures.rs` `reload_texture`).
+  A file truncated between the CPU decode and that read still records a failure there: a panic
+  in strict mode, magenta on screen otherwise. Uploading
+  the decoded pixels would close it; that is a renderer change.
+- The staging sweep goes by name shape and age. A writer stalled for over ten minutes between
+  staging and rename loses its rename and reports an error (the target stays intact). A
+  user-made file named exactly `<file>.<digits>.<digits>.tmp` that is over ten minutes old is
+  deleted.
+
+⚠️ **Not verified:** the wasm changes only compile here, and no GPU or browser run exercised the
+re-upload paths. Hot-reload failure filtering is covered as a pure function, not through a live
+watcher. The backlog rows below are untouched.
 
 **Fix now — wrong behaviour (11)**
 
@@ -317,7 +358,7 @@ row duplicates group 1's `prefab.rs:416` row from the API side; fix them togethe
 
 | Item | Where | What settles it |
 |---|---|---|
-| *(re-read)* **`hierarchy::attach` permits multi-entity cycles.** Only `child == parent` is rejected; A under B then B under A makes descendant walks and recursive delete non-terminating. | `src/hierarchy.rs:54` | Unit test, bounded repro first (see group 1's `prefab.rs:416`) |
+| ~~*(re-read)* **`hierarchy::attach` permits multi-entity cycles.** Only `child == parent` is rejected; A under B then B under A makes descendant walks and recursive delete non-terminating.~~ **DONE v0.160.0** with group 1 — `attach` refuses any edge that closes a loop. | `src/hierarchy.rs:54` | Unit test, bounded repro first (see group 1's `prefab.rs:416`) |
 | *(re-read)* **Re-attaching a child leaves it in its old parent's `Children`.** Move C from A to B, recursively delete A: C is deleted too. | `src/hierarchy.rs:59` | Unit test |
 | **`push_scene` does not suspend the scene beneath**, although its doc says it does — the scheduler runs every system, so a pause menu leaves gameplay advancing. | `src/app/scenes.rs:201`, doc at `:99` | Unit test counting lower-scene updates across push/pop |
 | *(re-read)* **Pop removes the last `owned` systems by position, not ownership.** An App system added after a scene enters is removed on pop, and one scene-owned system keeps running after `on_exit`. | `src/app/scenes.rs:221` | Unit test |

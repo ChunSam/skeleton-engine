@@ -242,17 +242,54 @@ pub struct AssetServer {
     async_tx: std::sync::mpsc::SyncSender<async_loading::AsyncImageResult>,
     #[cfg(not(target_arch = "wasm32"))]
     async_rx: std::sync::mpsc::Receiver<async_loading::AsyncImageResult>,
+    /// Keys whose pixels changed outside a file-watch event (a successful
+    /// [`retry_failed_image`](AssetServer::retry_failed_image)). Drained into the next
+    /// `poll_reloads` result so `App` re-uploads them — the GPU otherwise keeps the cached magenta,
+    /// because the per-frame upload skips any key it already holds. Native only.
+    #[cfg(not(target_arch = "wasm32"))]
+    refreshed: Vec<String>,
+    /// This server's fetch completions (wasm). Each fetch gets a clone and pushes into it, so a
+    /// completion can only reach the server that started it. A thread-local queue shared by every
+    /// server let one server drain another's result and leave that handle `Loading` forever; and a
+    /// completion for a dropped server now drops with its queue instead of lingering.
+    #[cfg(target_arch = "wasm32")]
+    wasm_completions: async_loading::WasmCompletions,
 }
 
 pub(crate) fn asset_key(path: impl AsRef<Path>) -> Arc<str> {
     let path = path.as_ref();
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // Canonicalizing a relative path resolves it against the WORKING DIRECTORY. Key by the
+        // file resolution picks instead: an `assets/hero.png` sitting in the cwd used to become
+        // the absolute key, `resolve` passed it straight through, and the cwd copy loaded instead
+        // of the asset root's.
         if let Ok(canonical) = path.canonicalize() {
-            return canonical.to_string_lossy().as_ref().into();
+            let resolved = crate::asset_path::resolve(path).canonicalize().ok();
+            return key_from(path, Some(canonical), resolved);
         }
     }
     path.to_string_lossy().as_ref().into()
+}
+
+/// The key policy behind [`asset_key`], over already-canonicalized paths so it is testable
+/// without a working directory or an asset root.
+///
+/// A path that canonicalizes (a working-directory file exists) is keyed by the canonical path of
+/// **the file resolution picks** — the working-directory copy when nothing shadows it, the asset
+/// root's copy when the root does. Either way the key is absolute, so every spelling of the path
+/// (`assets/a.png`, `./assets/a.png`) shares one key, and the absolute key reads the right file.
+/// A path that does not canonicalize, or whose resolved file does not (a pinned root without the
+/// file), keeps its logical spelling.
+#[cfg(not(target_arch = "wasm32"))]
+fn key_from(path: &Path, canonical: Option<PathBuf>, resolved: Option<PathBuf>) -> Arc<str> {
+    match (canonical, resolved) {
+        (Some(_), Some(r)) => r.to_string_lossy().as_ref().into(),
+        // The cwd copy exists but resolution found nothing it can canonicalize — a pinned root
+        // that lacks the file. Keying by the cwd copy would read it; keep the logical path so the
+        // miss stays a miss.
+        _ => path.to_string_lossy().as_ref().into(),
+    }
 }
 
 impl AssetServer {
@@ -294,6 +331,7 @@ impl AssetServer {
                 watched_resolved_to_logical: std::collections::HashMap::new(),
                 async_tx,
                 async_rx,
+                refreshed: Vec::new(),
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -303,6 +341,7 @@ impl AssetServer {
             path_to_id: HashMap::new(),
             atlases: HashMap::new(),
             atlas_path_to_id: HashMap::new(),
+            wasm_completions: Default::default(),
         }
     }
 }

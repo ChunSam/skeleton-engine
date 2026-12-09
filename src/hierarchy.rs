@@ -56,6 +56,17 @@ pub fn attach(world: &mut World, child: Entity, parent: Entity) {
         log::warn!("hierarchy::attach: cannot attach an entity to itself ({child:?}); ignoring");
         return;
     }
+    // A longer loop is as fatal as a self-loop: with A under B, attaching B under A made every
+    // later `descendants` walk and `despawn_recursive` run forever. `reparent` already refused
+    // this; `attach` — which scene loading calls with whatever `parent` tags the file holds — did
+    // not.
+    if is_ancestor(world, child, parent) {
+        log::warn!(
+            "hierarchy::attach: {parent:?} is a descendant of {child:?}; attaching would create a \
+             cycle — ignoring"
+        );
+        return;
+    }
     world.add_component(child, Parent(parent));
     let mut children = world
         .get::<Children>(parent)
@@ -452,6 +463,31 @@ fn compose(parent: &GlobalTransform, local: &Transform) -> GlobalTransform {
 mod tests {
     use super::*;
     use crate::ecs::World;
+
+    /// A two-entity loop is refused. Asserted on the components alone — walking `descendants`
+    /// on a cyclic graph would hang the test instead of failing it.
+    #[test]
+    fn attach_refuses_a_multi_entity_cycle() {
+        let mut world = World::new();
+        let a = world.spawn();
+        let b = world.spawn();
+        let c = world.spawn();
+        attach(&mut world, a, b); // a under b
+        attach(&mut world, b, c); // b under c
+        attach(&mut world, c, a); // would close c → a → b → c
+
+        assert!(
+            world.get::<Parent>(c).is_none(),
+            "the cycle-closing edge must be refused"
+        );
+        let a_children = world.get::<Children>(a).map(|ch| ch.0.clone());
+        assert!(
+            a_children.is_none_or(|ch| !ch.contains(&c)),
+            "nor may it be half-applied on the parent's side"
+        );
+        assert_eq!(world.get::<Parent>(a).map(|p| p.0), Some(b));
+        assert_eq!(world.get::<Parent>(b).map(|p| p.0), Some(c));
+    }
 
     fn pos(world: &World, e: Entity) -> Vec2 {
         world.get::<GlobalTransform>(e).unwrap().position

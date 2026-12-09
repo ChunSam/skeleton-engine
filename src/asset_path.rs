@@ -262,8 +262,13 @@ pub fn candidate_roots() -> Vec<PathBuf> {
 /// Split out from [`resolve`] so it can be tested against a temporary directory **without
 /// touching the process-global root** — which a parallel test suite shares, and which a test that
 /// mutated it would silently impose on every other test's asset loads.
+///
+/// `pinned` says the roots are a [`set_asset_root`] root rather than the default search. A miss
+/// then returns the path joined to that root, never the bare relative path: the bare path would be
+/// read against the **working directory**, so a stray `items.ron` there loaded silently — the
+/// exact fallback `set_asset_root` promises not to make.
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_in(roots: &[PathBuf], path: &Path) -> PathBuf {
+fn resolve_in(roots: &[PathBuf], path: &Path, pinned: bool) -> PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
     }
@@ -273,17 +278,23 @@ fn resolve_in(roots: &[PathBuf], path: &Path) -> PathBuf {
             return candidate;
         }
     }
-    path.to_path_buf()
+    match roots.first() {
+        Some(root) if pinned => root.join(path),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Resolves a relative asset path against the engine's asset root; see the [module docs](self).
 ///
 /// An absolute path is returned unchanged. A relative path is returned joined to the first
-/// candidate root under which it exists. If it exists under none of them, the path is returned
-/// **unchanged**, so the ensuing error names the path the caller actually asked for.
+/// candidate root under which it exists. If it exists under none of them, the default search
+/// returns the path **unchanged**, so the ensuing error names the path the caller actually asked
+/// for (the working directory was already one of the candidates, so reading it finds nothing new).
+/// A root pinned by [`set_asset_root`] returns `root/path` instead, so a miss stays a miss.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn resolve(path: impl AsRef<Path>) -> PathBuf {
-    resolve_in(&candidate_roots(), path.as_ref())
+    let pinned = asset_root().is_some();
+    resolve_in(&candidate_roots(), path.as_ref(), pinned)
 }
 
 /// wasm has no filesystem — asset paths are URLs fetched by the host — so resolution is identity.
@@ -415,7 +426,11 @@ mod tests {
         let file = nested.join("pixel.png");
         std::fs::write(&file, b"not really a png").unwrap();
 
-        let resolved = resolve_in(std::slice::from_ref(&dir), Path::new("assets/pixel.png"));
+        let resolved = resolve_in(
+            std::slice::from_ref(&dir),
+            Path::new("assets/pixel.png"),
+            false,
+        );
 
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(resolved, file);
@@ -436,10 +451,35 @@ mod tests {
         let file = holds.join("pixel.png");
         std::fs::write(&file, b"x").unwrap();
 
-        let resolved = resolve_in(&[empty, holds], Path::new("pixel.png"));
+        let resolved = resolve_in(&[empty, holds], Path::new("pixel.png"), false);
 
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(resolved, file);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_pinned_root_miss_never_falls_back_to_the_bare_relative_path() {
+        // The bare relative path is read against the working directory, which a pinned root
+        // promises not to consult. `Cargo.toml` exists in the working directory of every
+        // `cargo test` run, so returning it unchanged would read the wrong file.
+        let root = std::env::temp_dir().join(format!(
+            "engine-asset-pinned-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let rel = Path::new("Cargo.toml");
+        assert!(rel.exists(), "precondition: the cwd copy must exist");
+
+        let pinned = resolve_in(std::slice::from_ref(&root), rel, true);
+        let unpinned = resolve_in(std::slice::from_ref(&root), rel, false);
+
+        assert_eq!(pinned, root.join(rel));
+        assert!(!pinned.exists(), "a pinned miss must stay a miss");
+        assert_eq!(
+            unpinned, rel,
+            "the default search keeps naming the caller's path"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

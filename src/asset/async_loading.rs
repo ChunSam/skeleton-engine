@@ -21,12 +21,12 @@ pub(super) struct AsyncImageResult {
 
 // ─── WASM Async Queue ─────────────────────────────────────────────────────────
 
+/// One server's queue of finished fetches: `(id, path, result)`. Shared (`Rc`) between the
+/// server and its in-flight fetches only — see `AssetServer::wasm_completions`.
 #[cfg(target_arch = "wasm32")]
-thread_local! {
-    #[allow(clippy::type_complexity)]
-    static WASM_ASYNC_QUEUE: RefCell<std::collections::VecDeque<(AssetId, String, (ImageAsset, AssetLoadState))>>
-        = const { RefCell::new(std::collections::VecDeque::new()) };
-}
+pub(super) type WasmCompletions = std::rc::Rc<
+    RefCell<std::collections::VecDeque<(AssetId, String, (ImageAsset, AssetLoadState))>>,
+>;
 
 impl AssetServer {
     /// Loads an image asynchronously in the background.
@@ -38,7 +38,8 @@ impl AssetServer {
     /// - WASM: `wasm_bindgen_futures::spawn_local` + `fetch` API
     pub fn load_image_async(&mut self, path: impl AsRef<Path>) -> Handle<ImageAsset> {
         let key = asset_key(path.as_ref());
-        // cache check — return existing handle if already loaded or loading
+        // cache check — return existing handle if already loaded, loading or failed (a failure is
+        // retried only through `retry_failed_image`)
         if let Some(&id) = self.path_to_id.get(&key) {
             return Handle {
                 id,
@@ -69,7 +70,7 @@ impl AssetServer {
 
         #[cfg(target_arch = "wasm32")]
         {
-            spawn_image_fetch_wasm(id, key.to_string());
+            spawn_image_fetch_wasm(id, key.to_string(), self.wasm_completions.clone());
         }
 
         Handle {
@@ -94,13 +95,14 @@ impl AssetServer {
         }
 
         #[cfg(target_arch = "wasm32")]
-        WASM_ASYNC_QUEUE.with(|q| {
-            while let Some((id, path, (asset, state))) = q.borrow_mut().pop_front() {
+        {
+            let mine: Vec<_> = self.wasm_completions.borrow_mut().drain(..).collect();
+            for (id, path, (asset, state)) in mine {
                 self.images.insert(id, asset.clone());
                 self.image_load_states.insert(id, state);
                 completed.push((path, asset));
             }
-        });
+        }
 
         completed
     }
@@ -186,9 +188,9 @@ async fn fetch_image_wasm(url: &str) -> (ImageAsset, AssetLoadState) {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(super) fn spawn_image_fetch_wasm(id: AssetId, path: String) {
+pub(super) fn spawn_image_fetch_wasm(id: AssetId, path: String, completions: WasmCompletions) {
     wasm_bindgen_futures::spawn_local(async move {
         let result = fetch_image_wasm(&path).await;
-        WASM_ASYNC_QUEUE.with(|q| q.borrow_mut().push_back((id, path, result)));
+        completions.borrow_mut().push_back((id, path, result));
     });
 }

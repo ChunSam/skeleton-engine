@@ -674,3 +674,34 @@ fn spawn_scene_def_resolves_a_forward_parent_reference() {
         "the child listed before its parent must still attach"
     );
 }
+
+/// A scene file whose `parent` tags form a loop must not load as a cyclic hierarchy: every later
+/// `descendants` walk or `despawn_recursive` on it would never return. Asserted on `Parent`
+/// components alone so that a regression fails instead of hanging.
+#[test]
+fn a_scene_with_cyclic_parent_tags_loads_without_a_cycle() {
+    use crate::hierarchy::Parent;
+
+    let def = |tag: &str, parent: &str| EntityDef {
+        tag: Some(tag.into()),
+        transform: Some(Transform::default()),
+        sprite: None,
+        parent: Some(parent.into()),
+        components: HashMap::new(),
+    };
+    let scene = SceneDef {
+        entities: vec![def("a", "b"), def("b", "a")],
+        ..Default::default()
+    };
+
+    let mut world = World::new();
+    let e = spawn_scene_def(&mut world, &scene);
+    let parent_of = |x: Entity| world.get::<Parent>(x).map(|p| p.0);
+
+    assert_eq!(parent_of(e[0]), Some(e[1]), "the first edge is kept");
+    assert_eq!(
+        parent_of(e[1]),
+        None,
+        "the edge that closes the loop is refused"
+    );
+}

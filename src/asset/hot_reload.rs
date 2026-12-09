@@ -7,7 +7,9 @@ use notify::{RecursiveMode, Watcher};
 #[cfg(not(target_arch = "wasm32"))]
 use super::asset_key;
 #[cfg(not(target_arch = "wasm32"))]
-use super::image_loading::decode_image_with_state;
+use super::image_loading::try_decode_image;
+#[cfg(not(target_arch = "wasm32"))]
+use super::AssetLoadState;
 use super::AssetServer;
 
 impl AssetServer {
@@ -30,7 +32,8 @@ impl AssetServer {
         {
             let rx = match &self.reload_rx {
                 Some(r) => r,
-                None => return Vec::new(),
+                // No watcher: no file events, but a retried image still needs its re-upload.
+                None => return gpu_reload_list(Vec::new(), &[], &mut self.refreshed),
             };
             let mut seen: Vec<String> = Vec::new();
             while let Ok(path) = rx.try_recv() {
@@ -46,19 +49,48 @@ impl AssetServer {
                     seen.push(key_str);
                 }
             }
-            for path_str in &seen {
-                let key: Arc<str> = path_str.as_str().into();
-                if let Some(&id) = self.path_to_id.get(&key) {
-                    let (asset, state) = decode_image_with_state(path_str);
-                    self.images.insert(id, asset);
-                    self.image_load_states.insert(id, state);
-                }
-                // Non-image paths are returned as-is; registries (ScriptRegistry,
-                // DataTableRegistry, etc.) reload them via the HotReloadable forwarder
-                // in schedule.rs.
-            }
-            seen
+            // An image whose reload failed is dropped from the result: `App` re-reads every
+            // returned path from disk for the GPU, and that read would record the failure
+            // (panicking in strict mode) and upload magenta — undoing the exemption below.
+            let failed = self.reload_images(&seen);
+            // Non-image paths are returned as-is; registries (ScriptRegistry,
+            // DataTableRegistry, etc.) reload them via the HotReloadable forwarder
+            // in schedule.rs.
+            gpu_reload_list(seen, &failed, &mut self.refreshed)
         }
+    }
+
+    /// Re-decodes the images among `keys` after their files changed on disk.
+    ///
+    /// A hot reload that fails is **not** a load failure (see the `asset_path` module docs): the
+    /// image loaded once, and an editor that writes in two steps can be caught half-saved. It
+    /// used to go through the initial-load path anyway, so a strict dev build panicked despite
+    /// the documented exemption and a non-strict one swapped the last good image for magenta.
+    /// Now a failed reload warns and keeps the last good pixels; the next save reloads again.
+    ///
+    /// Returns the keys whose reload failed, so the caller can keep them away from the GPU.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn reload_images(&mut self, keys: &[String]) -> Vec<String> {
+        let mut failed = Vec::new();
+        for path_str in keys {
+            let key: Arc<str> = path_str.as_str().into();
+            let Some(&id) = self.path_to_id.get(&key) else {
+                continue;
+            };
+            match try_decode_image(path_str) {
+                Ok(asset) => {
+                    self.images.insert(id, asset);
+                    self.image_load_states.insert(id, AssetLoadState::Loaded);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "hot reload of '{path_str}' failed, keeping the last good image: {e}"
+                    );
+                    failed.push(path_str.clone());
+                }
+            }
+        }
+        failed
     }
 
     /// Translate a path the OS watcher reported (the *resolved* file it fired on) back to the
@@ -150,4 +182,26 @@ impl AssetServer {
     pub fn watch_particle_config_path(&mut self, path: impl Into<String>) {
         self.watch_path(path);
     }
+}
+
+/// What `poll_reloads` hands `App` to re-read for the GPU: the changed paths minus the images
+/// whose reload failed (re-reading those would record the failure and upload magenta), plus the
+/// keys a successful retry refreshed since the last poll (the per-frame upload skips keys the GPU
+/// already holds, so without this the cached magenta stays on screen). Pure, so it is tested
+/// without a watcher.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn gpu_reload_list(
+    mut changed: Vec<String>,
+    failed: &[String],
+    refreshed: &mut Vec<String>,
+) -> Vec<String> {
+    for key in refreshed.drain(..) {
+        if !changed.contains(&key) {
+            changed.push(key);
+        }
+    }
+    // Last, so a failure wins over a refresh queued earlier in the same frame: the file on disk is
+    // the failed one either way.
+    changed.retain(|p| !failed.contains(p));
+    changed
 }

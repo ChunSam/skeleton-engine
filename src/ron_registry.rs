@@ -62,8 +62,14 @@ impl<V> Default for RonRegistry<V> {
 
 impl<V> RonRegistry<V> {
     /// Insert a value directly under `name` (in-memory; records no source path).
+    ///
+    /// Replacing a value that was [`load`](RonRegistry::load)ed from a file also drops that file
+    /// binding: otherwise the next edit of the old file hot-reloaded over the inserted value.
     pub fn insert(&mut self, name: impl Into<String>, value: V) {
-        self.items.insert(name.into(), value);
+        let name = name.into();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.paths.remove(&name);
+        self.items.insert(name, value);
     }
 
     /// Look up a value by name.
@@ -130,6 +136,37 @@ mod tests {
         assert_eq!(reg.get("a"), Some(&1));
         assert_eq!(reg.get("missing"), None);
         assert_eq!(reg.names(), vec!["a".to_string(), "b".to_string()]);
+    }
+
+    /// Replacing a file-loaded value in memory drops the file binding, so editing the old file
+    /// no longer reloads over the replacement.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn insert_over_a_loaded_value_unbinds_its_file() {
+        struct V(String);
+        impl RonLoadable for V {
+            type Err = std::io::Error;
+            fn load_ron(path: &str) -> Result<Self, Self::Err> {
+                Ok(V(std::fs::read_to_string(path)?))
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "ron_reg_insert_{}-{:?}.txt",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let p = path.to_string_lossy().to_string();
+        std::fs::write(&path, "from file").unwrap();
+
+        let mut reg: RonRegistry<V> = RonRegistry::default();
+        reg.load("config", &p).unwrap();
+        reg.insert("config", V("in memory".into()));
+        std::fs::write(&path, "edited file").unwrap();
+        reg.reload_path(&p, "test");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(reg.get("config").unwrap().0, "in memory");
     }
 
     // The canonical-path hot-reload contract every wrapper relies on: store the canonical key

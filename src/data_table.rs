@@ -182,13 +182,19 @@ impl DataTable {
     }
 
     /// Write the table back to its source file and clear `dirty`.
+    ///
+    /// "Its source file" is the one [`load`](Self::load) actually read: `path` is resolved against
+    /// the asset root exactly as the load was. Writing the bare `path` instead put the edits in
+    /// the working directory whenever the table came from an asset root, and the next load read
+    /// the untouched original — the save looked like it had been lost. The write stages beside the
+    /// file and renames, like every engine save, so a failure leaves the previous file intact.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&mut self) -> Result<(), SaveError> {
         if self.path.is_empty() {
             return Err(SaveError::Ron("table has no path set".into()));
         }
         let s = self.to_ron_string()?;
-        std::fs::write(&self.path, s)?;
+        crate::save::write_atomic(&crate::asset_path::resolve(&self.path), s.as_bytes())?;
         self.dirty = false;
         Ok(())
     }

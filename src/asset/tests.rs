@@ -393,3 +393,161 @@ fn load_atlas_bytes_reports_a_corrupt_embed_as_a_failure() {
         "a corrupt embedded sheet must be recorded in asset_failures()"
     );
 }
+
+/// A scratch directory unique to this process and test thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn scratch_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "engine-asset-{tag}-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A path that canonicalizes is keyed by the file resolution picks. When an asset root shadows a
+/// working-directory copy, the key is the root's file — not the cwd's, which is what used to load.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_cwd_file_that_resolution_does_not_pick_does_not_become_the_key() {
+    use std::path::{Path, PathBuf};
+    let logical = Path::new("assets/hero.png");
+    let cwd_copy = PathBuf::from("/game/cwd/assets/hero.png");
+    let root_copy = PathBuf::from("/game/root/assets/hero.png");
+
+    let agreed = key_from(logical, Some(cwd_copy.clone()), Some(cwd_copy.clone()));
+    let shadowed = key_from(logical, Some(cwd_copy), Some(root_copy));
+    let absent = key_from(logical, None, Some(PathBuf::from("/x")));
+    let pinned_miss = key_from(
+        logical,
+        Some(PathBuf::from("/game/cwd/assets/hero.png")),
+        None,
+    );
+
+    assert_eq!(
+        &*agreed, "/game/cwd/assets/hero.png",
+        "dev layout: unchanged"
+    );
+    assert_eq!(
+        &*shadowed, "/game/root/assets/hero.png",
+        "shadowed: the root's file, absolute, so every spelling shares one key"
+    );
+    assert_eq!(&*absent, "assets/hero.png", "no cwd copy: unchanged");
+    assert_eq!(
+        &*pinned_miss, "assets/hero.png",
+        "a pinned root without the file must not be keyed by the cwd copy"
+    );
+}
+
+/// A hot reload that cannot decode (an editor caught half-saving) keeps the last good image and
+/// is not a load failure: no magenta swap, no `Failed` state, nothing in `asset_failures()` — and
+/// so no panic under strict mode, which is the documented exemption.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_hot_reload_keeps_the_last_good_image() {
+    let dir = scratch_dir("reload");
+    let file = dir.join("hero.png");
+    std::fs::write(&file, png_bytes(3, 2)).unwrap();
+    let mut server = AssetServer::new();
+    let handle = server.load_image(&file);
+    assert_eq!(server.load_state(&handle), AssetLoadState::Loaded);
+
+    std::fs::write(&file, b"half-saved").unwrap();
+    let failed = server.reload_images(&[handle.path().to_string()]);
+    let (w, h) = {
+        let img = server.get_image(&handle).unwrap();
+        (img.width, img.height)
+    };
+    let state = server.load_state(&handle);
+    let recorded = crate::asset_path::asset_failures()
+        .iter()
+        .any(|f| f.path == handle.path());
+
+    std::fs::write(&file, png_bytes(5, 4)).unwrap();
+    server.reload_images(&[handle.path().to_string()]);
+    let repaired = server.get_image(&handle).map(|i| (i.width, i.height));
+    std::fs::remove_dir_all(&dir).ok();
+
+    assert_eq!(
+        (w, h),
+        (3, 2),
+        "the last good pixels must survive a bad reload"
+    );
+    assert_eq!(state, AssetLoadState::Loaded);
+    assert!(!recorded, "a failed hot reload is not an asset failure");
+    assert_eq!(
+        failed,
+        [handle.path().to_string()],
+        "reported so the GPU re-read is skipped"
+    );
+    assert_eq!(repaired, Some((5, 4)), "the next good save reloads");
+}
+
+/// A cached failure is not re-read by a repeated request (a per-frame request for a missing file
+/// costs nothing), but `retry_failed_image` loads it again under the same handle — including a
+/// file that did not exist at the first attempt — and queues the key for the GPU re-upload.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_image_is_retried_on_request_and_queued_for_the_gpu() {
+    let dir = scratch_dir("retry");
+    let corrupt = dir.join("corrupt.png");
+    std::fs::write(&corrupt, b"corrupt").unwrap();
+    let missing = dir.join("missing.png");
+    let mut server = AssetServer::new();
+
+    let c = server.load_image(&corrupt);
+    let m = server.load_image(&missing);
+    let both_failed = server.is_failed(c.id) && server.is_failed(m.id);
+
+    std::fs::write(&corrupt, png_bytes(2, 2)).unwrap();
+    let again = server.load_image(&corrupt);
+    let still_cached = server.is_failed(again.id);
+
+    std::fs::write(&missing, png_bytes(3, 3)).unwrap();
+    let retried_c = server.retry_failed_image(&c);
+    let retried_m = server.retry_failed_image(&m);
+    let retried_loaded = server.retry_failed_image(&c);
+    let states = (server.load_state(&c), server.load_state(&m));
+    let size_m = server.get_image(&m).map(|i| (i.width, i.height));
+    let refreshed = server.poll_reloads();
+    std::fs::remove_dir_all(&dir).ok();
+
+    assert!(both_failed, "precondition: both first loads fail");
+    assert_eq!(again.id, c.id);
+    assert!(
+        still_cached,
+        "a repeated request must not re-read a failure"
+    );
+    assert!(retried_c && retried_m);
+    assert!(!retried_loaded, "a loaded image is not retried");
+    assert_eq!(states, (AssetLoadState::Loaded, AssetLoadState::Loaded));
+    assert_eq!(size_m, Some((3, 3)));
+    assert!(
+        refreshed.contains(&c.path().to_string()) && refreshed.contains(&m.path().to_string()),
+        "both retried keys must reach the GPU re-upload list: {refreshed:?}"
+    );
+}
+
+/// The list `App` re-reads for the GPU drops images whose hot reload failed and adds keys a retry
+/// refreshed, without duplicates.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_gpu_reload_list_skips_failed_reloads_and_adds_refreshed_keys() {
+    let changed = vec![
+        "a.png".to_string(),
+        "b.png".to_string(),
+        "c.ron".to_string(),
+    ];
+    // `b.png` was retried successfully, then corrupted before this poll: the failure wins.
+    let mut refreshed = vec![
+        "d.png".to_string(),
+        "a.png".to_string(),
+        "b.png".to_string(),
+    ];
+
+    let list = hot_reload::gpu_reload_list(changed, &["b.png".to_string()], &mut refreshed);
+
+    assert_eq!(list, ["a.png", "c.ron", "d.png"]);
+    assert!(refreshed.is_empty(), "refreshed keys are consumed");
+}
