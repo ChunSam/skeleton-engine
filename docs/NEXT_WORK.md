@@ -233,8 +233,8 @@ The 2026-09-01 timing review records a lost list, not actionable items.
 backlog): 1 save/asset/data 11/6, 2 app core 16/4, 3 network 6/6, 4 input 5/10, 5
 physics/collision 3/10, 6 map/pathing 2/12, 7 game logic 3/12, 8 animation 2/11, 9 effects +
 leftovers 3/9 — **51 fix-now, 80 backlog, all read-derived.** The read phase is complete. **Group 1's 11 fix-now rows closed in v0.160.0**,
-which also closes group 2's `hierarchy::attach` cycle row (the two overlapped); the other overlap is
-egui key release (groups 2 + 4).
+which also closes group 2's `hierarchy::attach` cycle row (the two overlapped). **Group 2's other
+15 closed in v0.160.1**, which also closes group 4's egui key-release row (the other overlap).
 
 **The 2026-09-11 audio review closed in v0.159.5, all 9 rows**, including the measured crossfade
 fix; the later channel-transition analysis finding is fixed too. The editor continuation
@@ -342,7 +342,7 @@ watcher. The backlog rows below are untouched.
 
 No efficiency claims were made.
 
-### Open — the 2026-12-08 app-core review (group 2)
+### Fix-now closed in v0.160.1 — the 2026-12-08 app-core review (group 2)
 
 Group 2 of the same plan: **30 files / 10,824 lines**, read in full by one read-only Codex pass —
 every `src/app/**.rs` except `editor.rs` and `editor/` (14 / 5,357), `app.rs`, `scene.rs`,
@@ -354,26 +354,45 @@ context compacted mid-read, so treat its coverage claim with that in mind. Seven
 against the code by a second session and hold as written — marked *(re-read)*. The hierarchy-cycle
 row duplicates group 1's `prefab.rs:416` row from the API side; fix them together.
 
-**Fix now — wrong behaviour (16)**
+**Fix now — wrong behaviour (16) — all closed (one in v0.160.0, fifteen in v0.160.1).** Each code
+fix has a regression test that was seen to fail with the fix reverted; two Codex review passes
+added the text-scale, format-override and two test follow-ups. Four rows were settled
+differently from how they were filed:
+
+- **`push_scene` suspension** was fixed in the doc, not the code. Suspending the scene beneath would
+  have broken `rpg_quest_game`, whose town systems keep running under the pause scene (its own
+  `Where::Paused` gates the player, and its locale selftest needs the dialogue box to retranslate
+  while paused). The doc now says the scene beneath keeps running and how to gate it.
+- **`RenderCapabilities`** — gated as "GPU job", settled by a registration test (it wraps a
+  `wgpu::Adapter`, so like `Audio` the assertion is on the persistent registration).
+- **Keyboard release** — gated as "eyes", settled by a pure-function test of the forwarding rule.
+- **wasm render scale** — gated as "browser job", settled by a native test of the shared formula.
+
+The two GPU rows (particles across a replace, a second headless device) have new
+`tests/render.rs` tests, run locally on Metal, plus a third for a linear texture keeping its format
+on a second device. ⚠️ Not run: a browser with an oversized canvas, and a real windowed key
+release.
+⚠️ Render plugins that cache GPU resources still break across headless devices unless they
+rebuild per device — documented on `RenderPlugin`, not enforced.
 
 | Item | Where | What settles it |
 |---|---|---|
 | ~~*(re-read)* **`hierarchy::attach` permits multi-entity cycles.** Only `child == parent` is rejected; A under B then B under A makes descendant walks and recursive delete non-terminating.~~ **DONE v0.160.0** with group 1 — `attach` refuses any edge that closes a loop. | `src/hierarchy.rs:54` | Unit test, bounded repro first (see group 1's `prefab.rs:416`) |
-| *(re-read)* **Re-attaching a child leaves it in its old parent's `Children`.** Move C from A to B, recursively delete A: C is deleted too. | `src/hierarchy.rs:59` | Unit test |
-| **`push_scene` does not suspend the scene beneath**, although its doc says it does — the scheduler runs every system, so a pause menu leaves gameplay advancing. | `src/app/scenes.rs:201`, doc at `:99` | Unit test counting lower-scene updates across push/pop |
-| *(re-read)* **Pop removes the last `owned` systems by position, not ownership.** An App system added after a scene enters is removed on pop, and one scene-owned system keeps running after `on_exit`. | `src/app/scenes.rs:221` | Unit test |
-| *(re-read)* **`LoadProgress.total` counts requests; completion counts deduplicated loads.** The same image requested twice gives `total=2, loaded=1`, so a loading screen waiting for completion never exits. Cached requests after a scene replacement do the same. | `src/app/assets.rs:180` | Unit test |
-| **Scene replacement drops `RenderCapabilities`** — neither persisted nor rebuilt, so later scenes lose what the still-live GPU supports. Check against the v0.139.1 persistence audit before fixing. | `src/app/scenes.rs:35` | GPU job: resource present before and after replacement |
-| **Live GPU particles survive scene replacement** in renderer-owned buffers and keep drawing in the next scene. | `src/app/render/frame.rs:530` | GPU job |
-| **GPU re-initialisation replaces sprite/text renderers but keeps other device-owned state.** Two `screenshot_headless` calls with post-processing can reuse the first device's textures/pipelines and fail validation. | `src/app/window.rs:734` | GPU job |
-| **wasm clamps render scale to ≥ 1, but init can downscale below 1.** A 4096-wide canvas capped to a 2048 buffer reports the wrong logical viewport; rendering and input misalign. cfg drift. | `src/app/schedule.rs:251` | Browser job with an oversized canvas |
-| **Keyboard capture swallows releases as well as presses.** Hold a gameplay key, focus an egui text field, release: the key stays held. | `src/app/window.rs:245` | Eyes, native windowed run |
-| **Camera follow reads local `Transform.position`.** A child at x=10 under a parent at x=1000 is followed to x=10. | `src/app/schedule.rs:519` | Unit test |
-| **Culling bounds omit camera shake; projection includes it.** Edge sprites pop in and out during shake. | `src/camera.rs:213` | GPU job, deterministic shake |
-| *(re-read)* **Slider scene data with `min > max` panics** — `f32::clamp` asserts `min <= max` in the init hook. | `src/app/core_resources.rs:122` | Unit test loading malformed slider data |
-| *(re-read)* **World-preserving reparent inverts a singular parent matrix**; a zero-scale parent stores NaN in the child. | `src/hierarchy.rs:152` | Unit test: rejected or finite |
-| *(re-read)* **`Rng::range` overflows `hi - lo` in `i32`.** `range(i32::MIN, i32::MAX)` panics in debug and gives a wrong interval in release. | `src/rng.rs:64` | Unit test, debug and release |
-| **Weighted pick: finite weights can overflow the total.** Two `f32::MAX` weights make every draw fall to the last entry. | `src/rng.rs:150` | Unit test |
+| ~~*(re-read)* **Re-attaching a child leaves it in its old parent's `Children`.** Move C from A to B, recursively delete A: C is deleted too.~~ **DONE v0.160.1** | `src/hierarchy.rs:59` | Unit test |
+| ~~**`push_scene` does not suspend the scene beneath**, although its doc says it does — the scheduler runs every system, so a pause menu leaves gameplay advancing.~~ **DONE v0.160.1** | `src/app/scenes.rs:201`, doc at `:99` | Unit test counting lower-scene updates across push/pop |
+| ~~*(re-read)* **Pop removes the last `owned` systems by position, not ownership.** An App system added after a scene enters is removed on pop, and one scene-owned system keeps running after `on_exit`.~~ **DONE v0.160.1** | `src/app/scenes.rs:221` | Unit test |
+| ~~*(re-read)* **`LoadProgress.total` counts requests; completion counts deduplicated loads.** The same image requested twice gives `total=2, loaded=1`, so a loading screen waiting for completion never exits. Cached requests after a scene replacement do the same.~~ **DONE v0.160.1** | `src/app/assets.rs:180` | Unit test |
+| ~~**Scene replacement drops `RenderCapabilities`** — neither persisted nor rebuilt, so later scenes lose what the still-live GPU supports. Check against the v0.139.1 persistence audit before fixing.~~ **DONE v0.160.1** | `src/app/scenes.rs:35` | GPU job: resource present before and after replacement |
+| ~~**Live GPU particles survive scene replacement** in renderer-owned buffers and keep drawing in the next scene.~~ **DONE v0.160.1** | `src/app/render/frame.rs:530` | GPU job |
+| ~~**GPU re-initialisation replaces sprite/text renderers but keeps other device-owned state.** Two `screenshot_headless` calls with post-processing can reuse the first device's textures/pipelines and fail validation.~~ **DONE v0.160.1** | `src/app/window.rs:734` | GPU job |
+| ~~**wasm clamps render scale to ≥ 1, but init can downscale below 1.** A 4096-wide canvas capped to a 2048 buffer reports the wrong logical viewport; rendering and input misalign. cfg drift.~~ **DONE v0.160.1** | `src/app/schedule.rs:251` | Browser job with an oversized canvas |
+| ~~**Keyboard capture swallows releases as well as presses.** Hold a gameplay key, focus an egui text field, release: the key stays held.~~ **DONE v0.160.1** | `src/app/window.rs:245` | Eyes, native windowed run |
+| ~~**Camera follow reads local `Transform.position`.** A child at x=10 under a parent at x=1000 is followed to x=10.~~ **DONE v0.160.1** | `src/app/schedule.rs:519` | Unit test |
+| ~~**Culling bounds omit camera shake; projection includes it.** Edge sprites pop in and out during shake.~~ **DONE v0.160.1** | `src/camera.rs:213` | GPU job, deterministic shake |
+| ~~*(re-read)* **Slider scene data with `min > max` panics** — `f32::clamp` asserts `min <= max` in the init hook.~~ **DONE v0.160.1** | `src/app/core_resources.rs:122` | Unit test loading malformed slider data |
+| ~~*(re-read)* **World-preserving reparent inverts a singular parent matrix**; a zero-scale parent stores NaN in the child.~~ **DONE v0.160.1** | `src/hierarchy.rs:152` | Unit test: rejected or finite |
+| ~~*(re-read)* **`Rng::range` overflows `hi - lo` in `i32`.** `range(i32::MIN, i32::MAX)` panics in debug and gives a wrong interval in release.~~ **DONE v0.160.1** | `src/rng.rs:64` | Unit test, debug and release |
+| ~~**Weighted pick: finite weights can overflow the total.** Two `f32::MAX` weights make every draw fall to the last entry.~~ **DONE v0.160.1** | `src/rng.rs:150` | Unit test |
 
 **Backlog (4)**
 
@@ -434,7 +453,7 @@ parsing (bad input returns `Err`, no panic), frame ordering and stable sort.
 |---|---|---|
 | *(re-read)* **`just_pressed_with_gamepad` is level-triggered for axis bindings.** Documented, but against its name: a stick-bound menu "down" fires every frame while held (60 rows/s); the same action on a key moves one row. | `src/input/map.rs:242-244` | Unit test: axis held at 0.8 across a `flush` must not report `true` twice |
 | **A gilrs panic leaves gamepad slots held.** The handler sets `self.gilrs = None` but never clears `GamepadState`; a button or stick held at that moment stays held for the session. | `src/app/window.rs:914-919`, `src/input/gamepad.rs:113-117` | Unit test on a slot-clearing helper; the panic path by eye on hardware |
-| *(re-read)* **egui keyboard capture drops key releases** — same defect as group 2's row; the mouse path already guards this (`window.rs:372-376`). | `src/app/window.rs:245-265` | Eyes in the docked editor, or a unit test on an extracted predicate |
+| ~~*(re-read)* **egui keyboard capture drops key releases** — same defect as group 2's row; the mouse path already guards this (`window.rs:372-376`).~~ **DONE v0.160.1** with group 2 — `forwards_key_event`. | `src/app/window.rs:245-265` | Eyes in the docked editor, or a unit test on an extracted predicate |
 | *(re-read)* **`input_script` accepts `Click("Back")` / `"Forward"` but `InputState` tracks only three buttons**, so the action is a silent no-op — against the file's own "unknown names are errors" rule (`:163-165`). A selftest using it passes while the game never sees a click. | `src/input_script.rs:440-448`, `src/input/state.rs:242-249` | Unit test: `from_ron_str` with `Click("Back")` errors (or the button is tracked) |
 | *(re-read)* **`pinch_delta` is overwritten, not accumulated.** Two finger moves in one frame keep only the last; pinch speed depends on the device's event rate. | `src/input/touch.rs:100-119, 208-210` | Unit test: both fingers spread 10 in one frame gives 20 |
 

@@ -119,7 +119,9 @@ pub(super) fn register_core_component_metadata(world: &mut World) {
             "Slider",
             Some(Box::new(|w, e| {
                 if let Some(s) = w.get_mut::<crate::ui::Slider>(e) {
-                    s.value = s.initial_value.clamp(s.min, s.max);
+                    // `max`/`min`, not `clamp`: `clamp` panics on scene data with `min > max`
+                    // (or a NaN bound). This never panics and still lands inside a sane range.
+                    s.value = s.initial_value.max(s.min).min(s.max);
                 }
             })),
         );

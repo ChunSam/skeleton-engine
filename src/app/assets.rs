@@ -176,9 +176,17 @@ impl App {
             .resource_mut::<AssetServer>()
             .expect("AssetServer missing")
             .load_image_async(&path);
-        // Increment LoadProgress.total
-        if let Some(prog) = self.world.resource_mut::<LoadProgress>() {
-            prog.total += 1;
+        // Count a load, not a request: a second request for the same image, or one already loaded
+        // (cached across a scene reset), completes nothing new, so counting it left `loaded`
+        // short of `total` and a loading screen waiting forever.
+        let loading = self
+            .world
+            .resource::<AssetServer>()
+            .is_some_and(|s| s.load_state(&handle) == crate::asset::AssetLoadState::Loading);
+        if loading && self.load_progress_pending.insert(handle.path().to_string()) {
+            if let Some(prog) = self.world.resource_mut::<LoadProgress>() {
+                prog.total += 1;
+            }
         }
         handle
     }

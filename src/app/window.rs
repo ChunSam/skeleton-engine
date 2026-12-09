@@ -135,11 +135,7 @@ impl ApplicationHandler for App {
                             .max(1.0);
                         let (logical_w, logical_h) = super::WASM_LOGICAL_SIZE.with(|c| c.get());
                         if logical_w >= 1 && logical_h >= 1 {
-                            let scale = dpr
-                                .min(2048.0 / logical_w as f64)
-                                .min(2048.0 / logical_h as f64);
-                            let buf_w = ((logical_w as f64 * scale).round() as u32).clamp(1, 2048);
-                            let buf_h = ((logical_h as f64 * scale).round() as u32).clamp(1, 2048);
+                            let (buf_w, buf_h) = web_buffer_size(logical_w, logical_h, dpr);
                             if let Some(c) = web_sys::window()
                                 .and_then(|w| w.document())
                                 .and_then(|d| d.get_element_by_id(crate::DEFAULT_CANVAS_ID))
@@ -242,8 +238,9 @@ impl ApplicationHandler for App {
                 #[cfg(target_arch = "wasm32")]
                 let egui_wants_keyboard = false;
 
-                if !egui_wants_keyboard {
-                    if let Some(input) = self.world.resource_mut::<InputState>() {
+                if let Some(input) = self.world.resource_mut::<InputState>() {
+                    let pressed = state == ElementState::Pressed;
+                    if forwards_key_event(egui_wants_keyboard, pressed, input.is_pressed(key)) {
                         match state {
                             ElementState::Pressed => {
                                 input.press(key);
@@ -732,6 +729,7 @@ impl App {
     /// screenshot path ([`save_screenshot_headless`](App::save_screenshot_headless)); egui/IME
     /// setup, which needs a window, stays in `finish_init`.
     pub(in crate::app) fn init_gpu_renderers(&mut self, gpu: &GpuContext) {
+        let carried_formats = self.drop_previous_device_state();
         let mut sprite_renderer = SpriteRenderer::new(&gpu.device, &gpu.queue, gpu.config.format);
         // Drain into a local first so the per-path format lookup below borrows a separate field.
         let pending_textures: Vec<String> = self.pending_textures.drain(..).collect();
@@ -744,6 +742,45 @@ impl App {
             sprite_renderer.load_texture_with_format(&gpu.device, &gpu.queue, &path, format);
         }
         self.pending_texture_formats.clear();
+        // Textures the previous device held in a non-default format (a linear normal map): re-create
+        // them with that format before the default-format upload below claims their keys. The
+        // effective format is read off the old texture itself, so two spellings of one file that
+        // asked for different formats keep whichever won the first time. Pixels come from the
+        // CPU cache when it has them, so a file changed or deleted since is not re-read.
+        for (keys, format) in carried_formats {
+            if keys.iter().any(|k| sprite_renderer.has_texture_key(k)) {
+                continue;
+            }
+            // Pixels from the CPU cache under any spelling the old texture answered to.
+            let cached = self.world.resource::<AssetServer>().and_then(|assets| {
+                assets
+                    .image_assets_for_gpu()
+                    .find(|(k, _)| {
+                        keys.iter()
+                            .any(|key| key == k || crate::asset::asset_key(key).as_ref() == *k)
+                    })
+                    .map(|(_, a)| a.clone())
+            });
+            match cached {
+                Some(asset) => sprite_renderer.upload_image_with_format(
+                    &gpu.device,
+                    &gpu.queue,
+                    &keys,
+                    &asset,
+                    format,
+                ),
+                None => {
+                    // No cached pixels: read the file, then answer to every old spelling.
+                    sprite_renderer.load_texture_with_format(
+                        &gpu.device,
+                        &gpu.queue,
+                        &keys[0],
+                        format,
+                    );
+                    sprite_renderer.alias_texture(&keys[0], &keys);
+                }
+            }
+        }
         if let Some(assets) = self.world.resource::<AssetServer>() {
             for (path, asset) in assets.image_assets_for_gpu() {
                 if !sprite_renderer.has_texture_key(path) {
@@ -786,6 +823,37 @@ impl App {
         self.render.text_renderer = text_renderer;
     }
 
+    /// Before building renderers for a new device, drop everything the previous one owned.
+    ///
+    /// `init_gpu_renderers` runs once per device — the windowed init, and **every**
+    /// `screenshot_headless` / `capture_frames_headless` call, each with a fresh device. It replaced
+    /// the sprite and text renderers but kept the lazily built ones (post-process, bloom,
+    /// lighting, GPU particles, intermediates), so a second headless run with post-processing
+    /// drew with the first device's pipelines and textures and failed validation. Render targets
+    /// are re-created on the new device with the same size, format and filter. Returns the
+    /// textures the old device held in a non-default format, so the new one re-creates them in it. Render plugins are the game's own objects and
+    /// are kept; one that caches device resources must rebuild them itself (see `RenderPlugin`).
+    fn drop_previous_device_state(&mut self) -> Vec<(Vec<String>, wgpu::TextureFormat)> {
+        let Some(old_sprites) = self.render.sprite_renderer.as_ref() else {
+            return Vec::new(); // first init: nothing was built yet
+        };
+        let carried_formats = old_sprites.non_default_formats();
+        let plugins = std::mem::take(&mut self.render.render_plugins);
+        let targets = std::mem::take(&mut self.render.render_targets);
+        self.render = super::render_state::RenderState::new();
+        self.render.render_plugins = plugins;
+        for (name, rt) in targets {
+            self.pending_render_targets.push((
+                name,
+                rt.width,
+                rt.height,
+                Some(rt.format),
+                rt.filter,
+            ));
+        }
+        carried_formats
+    }
+
     fn finish_init(&mut self, gpu: GpuContext, window: Arc<Window>) {
         // WASM: rebind the GPU context as mutable so the surface can be resized to the DPR-scaled
         // buffer below. Native never resizes here, so it keeps the immutable parameter.
@@ -814,11 +882,7 @@ impl App {
                 let logical_w = canvas.width().max(1);
                 let logical_h = canvas.height().max(1);
                 super::WASM_LOGICAL_SIZE.with(|c| c.set((logical_w, logical_h)));
-                let scale = dpr
-                    .min(2048.0 / logical_w as f64)
-                    .min(2048.0 / logical_h as f64);
-                let buf_w = ((logical_w as f64 * scale).round() as u32).clamp(1, 2048);
-                let buf_h = ((logical_h as f64 * scale).round() as u32).clamp(1, 2048);
+                let (buf_w, buf_h) = web_buffer_size(logical_w, logical_h, dpr);
                 canvas.set_width(buf_w);
                 canvas.set_height(buf_h);
                 let style = canvas.style();
@@ -929,10 +993,88 @@ impl App {
     }
 }
 
+/// WebGL2's maximum texture size, which caps the wasm drawing buffer on each axis.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] // wasm-only callers; tested natively
+const WEB_MAX_BUFFER: f64 = 2048.0;
+
+/// The wasm drawing-buffer size for a canvas authored at `logical_w × logical_h`: logical ×
+/// device pixel ratio, uniformly scaled down so neither axis exceeds WebGL2's 2048 limit. One
+/// formula for the init and the resize path; [`web_render_scale`] reads back the scale it chose.
+/// Un-gated so native tests cover it.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] // wasm-only callers; tested natively
+pub(crate) fn web_buffer_size(logical_w: u32, logical_h: u32, dpr: f64) -> (u32, u32) {
+    let (lw, lh) = (logical_w.max(1) as f64, logical_h.max(1) as f64);
+    let scale = dpr.min(WEB_MAX_BUFFER / lw).min(WEB_MAX_BUFFER / lh);
+    let max = WEB_MAX_BUFFER as u32;
+    (
+        ((lw * scale).round() as u32).clamp(1, max),
+        ((lh * scale).round() as u32).clamp(1, max),
+    )
+}
+
+/// The render scale (buffer pixels per logical pixel) for a buffer `buffer_w` wide on a canvas
+/// authored `logical_w` wide. **Not** floored at 1: a canvas wider than 2048 gets a buffer
+/// scaled below 1 by [`web_buffer_size`], and flooring the scale at 1 reported a logical
+/// viewport of the buffer's size instead of the canvas's, so rendering and input disagreed.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] // wasm-only callers; tested natively
+pub(crate) fn web_render_scale(buffer_w: u32, logical_w: u32) -> f32 {
+    if logical_w >= 1 && buffer_w >= 1 {
+        buffer_w as f32 / logical_w as f32
+    } else {
+        1.0
+    }
+}
+
+/// Whether a key event reaches `InputState`. While egui has keyboard focus a **press** is
+/// swallowed (typing in a text field must not move the player), but a **release** of a key the
+/// game still holds always goes through. Swallowing it too left a key held down for good when
+/// focus moved to a text field mid-press.
+pub(crate) fn forwards_key_event(egui_wants_keyboard: bool, pressed: bool, held: bool) -> bool {
+    !egui_wants_keyboard || (!pressed && held)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::resources::Letterbox;
+
+    /// The wasm buffer and the render scale read back from it must agree with the authored canvas
+    /// size, including a canvas wider than WebGL2's 2048 limit, where the scale drops below 1.
+    #[test]
+    fn the_web_render_scale_reports_the_authored_canvas_size() {
+        for (lw, lh, dpr) in [
+            (800, 600, 2.0),
+            (4096, 1024, 1.0),
+            (4096, 3000, 2.0),
+            (1, 1, 1.0),
+        ] {
+            let (bw, bh) = web_buffer_size(lw, lh, dpr);
+            assert!(
+                bw <= 2048 && bh <= 2048,
+                "{lw}x{lh}@{dpr}: buffer {bw}x{bh}"
+            );
+            let scale = web_render_scale(bw, lw);
+            let logical = bw as f32 / scale;
+            assert!(
+                (logical - lw as f32).abs() < 0.5,
+                "{lw}x{lh}@{dpr}: buffer {bw} at scale {scale} reports {logical} wide"
+            );
+        }
+        assert_eq!(web_buffer_size(4096, 1024, 1.0), (2048, 512));
+    }
+
+    /// A held gameplay key released while a text field has focus must still be released.
+    #[test]
+    fn a_release_reaches_the_game_even_while_egui_has_the_keyboard() {
+        // egui focused: a new press is swallowed, the release of a held key is not.
+        assert!(!forwards_key_event(true, true, false));
+        assert!(forwards_key_event(true, false, true));
+        // A release of a key the game never saw pressed stays swallowed.
+        assert!(!forwards_key_event(true, false, false));
+        // No egui focus: everything goes through.
+        assert!(forwards_key_event(false, true, false));
+        assert!(forwards_key_event(false, false, false));
+    }
 
     /// A finger and a mouse must land in the same coordinate space.
     ///

@@ -207,11 +207,14 @@ impl Camera {
 
     /// Returns the world-space visible AABB of the current camera as `(min, max)`.
     ///
-    /// Sprites outside this rectangle are not visible on screen and can be culled.
+    /// Sprites outside this rectangle are not visible on screen and can be culled. Includes the
+    /// current [`shake_offset`](Self::shake_offset), matching [`view_proj`](Self::view_proj).
     pub fn visible_rect(&self, viewport_w: f32, viewport_h: f32) -> (Vec2, Vec2) {
         let zoom = self.safe_zoom();
-        let min = self.position;
-        let max = self.position + Vec2::new(viewport_w / zoom, viewport_h / zoom);
+        // The shake offset too, as `view_proj` applies it: culling against the unshaken rect
+        // popped sprites in and out along the edges during a shake.
+        let min = self.position + self.shake_offset();
+        let max = min + Vec2::new(viewport_w / zoom, viewport_h / zoom);
         (min, max)
     }
 
@@ -370,6 +373,26 @@ mod tests {
 
     const W: f32 = 800.0;
     const H: f32 = 600.0;
+
+    /// Culling must use the rect that is drawn. `view_proj` adds the shake offset; a culling rect
+    /// without it popped edge sprites in and out during a shake.
+    #[test]
+    fn the_visible_rect_moves_with_the_shake_like_the_projection() {
+        let mut cam = Camera::new(Vec2::new(100.0, 50.0), 1.0);
+        cam.shake(8.0, 1.0);
+        cam.update(0.05, None);
+        let offset = cam.shake_offset();
+        let (min, max) = cam.visible_rect(W, H);
+
+        assert!(offset != Vec2::ZERO, "precondition: the shake is active");
+        assert_eq!(min, cam.position + offset);
+        assert_eq!(max, cam.position + offset + Vec2::new(W, H));
+        let corner = cam.view_proj(W, H) * glam::Vec4::new(min.x, min.y, 0.0, 1.0);
+        assert!(
+            (corner.x + 1.0).abs() < 1e-4 && (corner.y - 1.0).abs() < 1e-4,
+            "the rect's min corner must be the projection's top-left: {corner:?}"
+        );
+    }
 
     #[test]
     fn world_to_screen_is_inverse_of_screen_to_world() {

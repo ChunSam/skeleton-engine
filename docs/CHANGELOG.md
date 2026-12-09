@@ -4,6 +4,52 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.160.1
+
+### Scenes, hierarchy, camera and GPU state stop leaking or drifting
+
+Fixes the fifteen remaining fix-now rows of the 2026-12-08 app-core review (group 2 in
+`docs/NEXT_WORK.md`).
+
+- **Scene stack.** `SceneCmd::Pop` removes exactly the popped scene's systems, tagged when they
+  were registered. It used to remove the last N by position, which took an `App::add_system`
+  system added meanwhile and left one of the scene's own running after `on_exit`.
+  `push_scene`'s doc claimed the scene beneath was suspended; it never was, and
+  `rpg_quest_game` relies on it running. The doc now says so and how to gate it.
+- **Scene replacement.** `RenderCapabilities` is persistent, so later scenes still see what the
+  live GPU supports. Live GPU particles are cleared instead of drawing on in the next scene.
+- **`LoadProgress` counts loads, not requests.** The same image requested twice, or one already
+  cached before a scene reset, no longer leaves `loaded < total` forever.
+- **Hierarchy.** `attach` removes a child from its old parent's `Children`, so deleting the old
+  parent no longer deletes a moved child. `reparent_keeping_world_position` refuses a
+  zero-scale parent, and `world_to_local_position` no longer inverts a singular parent matrix
+  (which stored NaN).
+- **Camera.** Follow targets a child's world position, not its local one. `visible_rect`
+  includes the shake offset, as `view_proj` does, so edge sprites no longer pop in and out
+  during a shake.
+- **Input.** A key released while an egui text field has focus is still released.
+- **GPU re-initialisation.** Each headless screenshot drops the engine's device-owned render
+  state: render targets are re-created on the new device, textures held in a non-default format
+  (a linear data texture) are re-created in that format from the cached pixels, and post-process and other lazily built renderers are rebuilt. A second
+  `screenshot_headless` with post-processing used to panic in wgpu validation. **Render plugins
+  are kept**; one that caches GPU resources must rebuild them per device (now documented on
+  `RenderPlugin`).
+- **wasm render scale** shares one formula with buffer sizing and is no longer floored at 1, so a
+  canvas wider than 2048 reports its real logical size. Text uses the same sub-unit scale
+  instead of flooring it at 1.
+- **Bad data no longer panics.** A slider with `min > max` or a NaN bound loads.
+  `Rng::range(i32::MIN, i32::MAX)` no longer overflows. A `WeightedTable` whose weights sum past
+  `f32::MAX` still draws by weight. Seeded streams for ordinary inputs are unchanged.
+
+Every code fix has a regression test that was seen to fail with the fix reverted (21
+sabotages), and the `push_scene` doc is pinned by a test that the scene beneath keeps running.
+The three GPU fixes are covered by new `tests/render.rs` tests, run locally on a Metal GPU.
+Reviewed in two read-only Codex passes; their findings (text scale floored at 1, format overrides
+lost on re-init and then a first fix that re-read files and could pick the wrong alias's format,
+two weak tests, over-claims) are fixed.
+**Not run:** the wasm scale change in a browser (the formula and text scale are tested
+natively), and the key release with a real window.
+
 ## 0.160.0
 
 ### Saves, assets and data tables stop losing or misreading files

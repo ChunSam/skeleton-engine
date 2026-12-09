@@ -9,6 +9,12 @@ use crate::ecs::World;
 /// sprite/UI/particle passes and BEFORE post-processing and lighting, so downstream
 /// effects still apply to whatever the plugin draws.
 ///
+/// **Device lifetime.** A plugin is the game's own object and is kept when the engine builds a new
+/// GPU device — which happens on **every** `App::screenshot_headless` /
+/// `capture_frames_headless` call. A plugin that caches a pipeline, buffer or texture must key it
+/// to `ctx.device` (or rebuild it) rather than reuse one from an earlier device; wgpu rejects a
+/// resource from another device.
+///
 /// # Example
 ///
 /// ```no_run

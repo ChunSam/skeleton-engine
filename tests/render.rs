@@ -1497,3 +1497,200 @@ fn nearest_light_survives_the_cap() {
          the cap is not actually culling"
     );
 }
+
+// ── Device and scene lifetimes (2026-12-08 app-core review, group 2) ─────────────────────────
+
+/// Two headless screenshots from one `App` each get a fresh device. The second used to draw with
+/// the first device's post-process pipelines and intermediates, which fails wgpu validation (a
+/// panic). It must render the same frame instead.
+#[test]
+fn a_second_headless_screenshot_with_post_processing_renders() {
+    let mut app = App::new();
+    let (w, h) = (64u32, 64u32);
+    app.world.insert_resource(WindowConfig {
+        title: "render-test: second device".into(),
+        width: w,
+        height: h,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+    });
+    app.world.insert_resource(PostProcessConfig {
+        enabled: true,
+        ..Default::default()
+    });
+    spawn_quad(
+        &mut app,
+        Vec2::new(32.0, 32.0),
+        Vec2::splat(32.0),
+        Sprite::colored(1.0, 0.0, 0.0),
+    );
+    let Some((_, _, first)) = render_or_skip(&mut app, 2) else {
+        return;
+    };
+    let (_, _, second) = app.screenshot_headless(2);
+    assert_eq!(
+        px_rgb(&first, w, 32, 32),
+        px_rgb(&second, w, 32, 32),
+        "the second device must draw what the first did"
+    );
+    assert!(
+        px_rgb(&second, w, 32, 32)[0] > 200,
+        "the quad must still be red"
+    );
+}
+
+/// GPU particles live in renderer buffers, not the World, so a scene `Replace` did not clear
+/// them: long-lived sparks from the old scene kept drawing in the new one.
+#[test]
+fn gpu_particles_do_not_survive_a_scene_replace() {
+    use engine::{Scene, SceneChange, SceneCmd, SystemRegistrar};
+
+    struct Empty;
+    impl Scene for Empty {
+        fn on_enter(&mut self, _w: &mut World, _s: &mut SystemRegistrar) {}
+        fn on_exit(&mut self, _w: &mut World) {}
+    }
+    /// Asks for a `Replace` once, at frame `at`.
+    struct ReplaceAt {
+        at: u32,
+        frame: u32,
+    }
+    impl System for ReplaceAt {
+        fn run(&mut self, world: &mut World, _dt: f32) {
+            self.frame += 1;
+            if self.frame == self.at {
+                if let Some(sc) = world.resource_mut::<SceneChange>() {
+                    sc.request(SceneCmd::Replace(Box::new(Empty)));
+                }
+            }
+        }
+    }
+    struct Sparks {
+        replace_at: u32,
+    }
+    impl Scene for Sparks {
+        fn on_enter(&mut self, world: &mut World, systems: &mut SystemRegistrar) {
+            let e = world.spawn();
+            world.add_component(
+                e,
+                Transform {
+                    position: Vec2::new(64.0, 64.0),
+                    scale: Vec2::ONE,
+                    rotation: 0.0,
+                    z: 0.0,
+                },
+            );
+            world.add_component(e, GpuParticleEmitter::default());
+            if let Some(em) = world.get_mut::<GpuParticleEmitter>(e) {
+                em.spawn_rate = 120.0;
+                em.lifetime = 30.0;
+                em.velocity = Vec2::ZERO;
+                em.velocity_spread = Vec2::splat(30.0);
+                em.color_start = Color::rgb(1.0, 1.0, 1.0);
+                em.color_end = Color::rgb(1.0, 1.0, 1.0);
+                em.size = 4.0;
+                em.gravity = Vec2::ZERO;
+            }
+            if self.replace_at > 0 {
+                systems.add(ReplaceAt {
+                    at: self.replace_at,
+                    frame: 0,
+                });
+            }
+        }
+        fn on_exit(&mut self, _w: &mut World) {}
+    }
+    fn lit(replace_at: u32) -> Option<usize> {
+        let mut app = App::new();
+        app.world.insert_resource(WindowConfig {
+            title: "render-test: particles across replace".into(),
+            width: 128,
+            height: 128,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+        });
+        app.set_scene(Box::new(Sparks { replace_at }));
+        let (_, _, px) = render_or_skip(&mut app, 30)?;
+        Some(count_far_from(&px, [0, 0, 0], 60))
+    }
+
+    let (Some(control), Some(replaced)) = (lit(0), lit(15)) else {
+        return;
+    };
+    assert!(
+        control > 0,
+        "control: the emitter must light pixels without a replace"
+    );
+    assert_eq!(
+        replaced, 0,
+        "after the Replace no particle may draw ({replaced} px lit; control {control})"
+    );
+}
+
+/// A texture loaded with a non-default format (a linear data texture) keeps that format on the
+/// next headless device, and is re-created from the cached pixels — not re-read from a file that
+/// may have changed or gone since. Mid-gray samples differently as linear and as sRGB, so a lost
+/// format shows up as a different pixel.
+#[test]
+fn a_linear_texture_keeps_its_format_on_a_second_device() {
+    let dir = std::env::temp_dir().join(format!("render_linear_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("gray.png");
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 128, 255]))
+        .save(&file)
+        .unwrap();
+    let path = file.to_string_lossy().to_string();
+
+    let mut app = App::new();
+    let (w, h) = (64u32, 64u32);
+    app.world.insert_resource(WindowConfig {
+        title: "render-test: linear texture".into(),
+        width: w,
+        height: h,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+    });
+    app.load_image_with_format(path.clone(), wgpu::TextureFormat::Rgba8Unorm);
+    spawn_quad(
+        &mut app,
+        Vec2::new(32.0, 32.0),
+        Vec2::splat(48.0),
+        Sprite::textured(path.as_str()),
+    );
+    let Some((_, _, first)) = render_or_skip(&mut app, 2) else {
+        std::fs::remove_dir_all(&dir).ok();
+        return;
+    };
+    std::fs::remove_dir_all(&dir).ok(); // the second device must not need the file
+    let (_, _, second) = app.screenshot_headless(2);
+
+    let srgb_gray = {
+        // Control: the same pixels as a default (sRGB) texture.
+        let mut control = App::new();
+        control.world.insert_resource(WindowConfig {
+            title: "render-test: srgb control".into(),
+            width: w,
+            height: h,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+        });
+        control.load_image_bytes("srgb_gray", &{
+            let mut png = Vec::new();
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 128, 255]))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            png
+        });
+        spawn_quad(
+            &mut control,
+            Vec2::new(32.0, 32.0),
+            Vec2::splat(48.0),
+            Sprite::textured("srgb_gray"),
+        );
+        let (_, _, px) = control.screenshot_headless(2);
+        px_rgb(&px, w, 32, 32)
+    };
+    let a = px_rgb(&first, w, 32, 32);
+    let b = px_rgb(&second, w, 32, 32);
+    assert_ne!(
+        a, srgb_gray,
+        "precondition: linear and sRGB gray must differ ({a:?})"
+    );
+    assert_eq!(a, b, "the second device must keep the linear format");
+}

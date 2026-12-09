@@ -133,6 +133,19 @@ impl Default for DisplayScaleFactor {
     }
 }
 
+impl DisplayScaleFactor {
+    /// The factor renderers multiply by: the stored value when it is finite and positive, else
+    /// `1.0`. **Not** floored at 1 — on wasm a canvas wider than WebGL2's 2048 limit gets a buffer
+    /// scaled below 1, and text floored at 1 drew at twice the size and position of the sprites.
+    pub(crate) fn render_scale(self) -> f32 {
+        if self.0.is_finite() && self.0 > 0.0 {
+            self.0
+        } else {
+            1.0
+        }
+    }
+}
+
 /// HTML element id the wasm backend binds the winit window / wgpu surface to.
 ///
 /// The single source of truth shared by the window setup and the GPU context (forks that
@@ -248,6 +261,14 @@ pub struct PendingResize(pub Option<(u32, u32)>);
 #[cfg(test)]
 mod letterbox_tests {
     use super::*;
+
+    #[test]
+    fn the_render_scale_keeps_sub_unit_values_and_guards_bad_ones() {
+        assert_eq!(DisplayScaleFactor(0.5).render_scale(), 0.5);
+        assert_eq!(DisplayScaleFactor(2.0).render_scale(), 2.0);
+        assert_eq!(DisplayScaleFactor(0.0).render_scale(), 1.0);
+        assert_eq!(DisplayScaleFactor(f32::NAN).render_scale(), 1.0);
+    }
 
     #[test]
     fn same_aspect_larger_window_has_no_bars() {

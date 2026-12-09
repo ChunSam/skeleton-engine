@@ -123,7 +123,10 @@ pub struct App {
     /// Policy for handling system panics.
     system_panic_policy: SystemPanicPolicy,
     /// (scene, number of systems registered by that scene). Used to restore systems on Push/Pop.
-    scene_stack: Vec<(Box<dyn Scene>, usize)>,
+    /// Each entry's token marks the systems it registered (`SystemConfig::owner`).
+    scene_stack: Vec<(Box<dyn Scene>, u64)>,
+    /// The next scene token; `0` is reserved for systems the App registered.
+    next_scene_token: u64,
     window: Option<Arc<Window>>,
     gpu: Option<GpuContext>,
     render: RenderState,
@@ -142,6 +145,10 @@ pub struct App {
     frame_interval: Duration,
     /// Texture paths registered before GPU init. Actually loaded in `resumed()`.
     pending_textures: Vec<String>,
+    /// Async image keys counted in `LoadProgress.total` and not yet completed. A key is counted
+    /// once however often it is requested, and only while it is actually loading, so `loaded`
+    /// can reach `total`. Cleared with `LoadProgress` on a scene reset.
+    load_progress_pending: std::collections::HashSet<String>,
     /// Non-sRGB pixel-format overrides for `pending_textures`, keyed by the registered
     /// path. Absent = the default `Rgba8UnormSrgb`. Set via `load_image_with_format`.
     pending_texture_formats: std::collections::HashMap<String, wgpu::TextureFormat>,
@@ -231,6 +238,7 @@ impl App {
             schedule_error_policy: ScheduleErrorPolicy::default(),
             system_panic_policy: SystemPanicPolicy::default(),
             scene_stack: Vec::new(),
+            next_scene_token: 1,
             window: None,
             gpu: None,
             render: RenderState::new(),
@@ -241,6 +249,7 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             frame_interval: Duration::from_secs_f64(1.0 / 60.0),
             pending_textures: Vec::new(),
+            load_progress_pending: std::collections::HashSet::new(),
             pending_texture_formats: std::collections::HashMap::new(),
             pending_render_targets: Vec::new(),
             event_flushers: Vec::new(),
@@ -337,6 +346,11 @@ impl App {
         // takes the output device with it. Audio then dies silently, and a game that clocks itself
         // off `Audio::bands()` (the since-deleted `beat_crawler` example) stops progressing at all.
         app.register_persistent::<crate::audio_facade::Audio>();
+
+        // `RenderCapabilities` describes the live GPU, which a scene change does not replace. It is
+        // inserted once at GPU init and never again, so the first `Replace` used to drop it and
+        // every later scene read "no capabilities" from a device that still had them.
+        app.register_persistent::<crate::renderer::context::RenderCapabilities>();
 
         // `AssetServer` and `ScriptRegistry` are **caches**, which `docs/PATTERNS.md` names
         // explicitly as session state that must persist ("config, device handles, caches").
@@ -634,6 +648,44 @@ mod tests {
         );
     }
 
+    /// Scene data is untrusted: a `Slider` saved with `min > max` (or a NaN bound) used to panic in
+    /// the engine's own post-spawn hook, because `f32::clamp` asserts `min <= max`.
+    #[test]
+    fn a_slider_with_inverted_bounds_loads_without_panicking() {
+        let mut app = App::new();
+        for (min, max) in [(10.0, 0.0), (f32::NAN, 1.0)] {
+            let slider = crate::ui::Slider {
+                initial_value: 5.0,
+                min,
+                max,
+                ..crate::ui::Slider::default()
+            };
+            let mut def = crate::prefab::EntityDef::default();
+            def.components.insert(
+                "Slider".to_string(),
+                ron::Value::String(ron::to_string(&slider).unwrap()),
+            );
+            let e = crate::prefab::spawn_entity_def(&mut app.world, &def);
+            let value = app.world.get::<crate::ui::Slider>(e).unwrap().value;
+            assert!(value.is_finite(), "min {min}, max {max}: value {value}");
+        }
+    }
+
+    /// `RenderCapabilities` holds a `wgpu::Adapter`, so no CI runner can build one to carry across
+    /// a reset; as with `Audio`, the assertion is on the registration, and the preservation
+    /// mechanism it opts into is proven by the tests above.
+    #[test]
+    fn render_capabilities_are_registered_to_survive_a_scene_reset() {
+        let app = App::new();
+        assert!(
+            app.persistent_resources.contains(&std::any::TypeId::of::<
+                crate::renderer::context::RenderCapabilities,
+            >()),
+            "RenderCapabilities is not persistent — the first scene change drops what the live \
+             GPU supports"
+        );
+    }
+
     #[test]
     fn audio_is_registered_to_survive_a_scene_reset() {
         // The one member of the family that cannot assert on a surviving *instance*: `Audio::new()`
@@ -678,6 +730,188 @@ mod tests {
             app.world.resource::<Counter>().unwrap().0,
             0,
             "a system added before `set_scene` must not survive the Replace"
+        );
+    }
+
+    /// `push_scene` does not suspend the scene beneath (documented; `rpg_quest_game` relies on it).
+    #[test]
+    fn the_scene_beneath_a_push_keeps_running() {
+        struct Base;
+        impl Scene for Base {
+            fn on_enter(&mut self, world: &mut World, systems: &mut crate::scene::SystemRegistrar) {
+                world.insert_resource(Counter::default());
+                systems.add(CountSystem);
+            }
+            fn on_exit(&mut self, _world: &mut World) {}
+        }
+        struct Overlay;
+        impl Scene for Overlay {
+            fn on_enter(&mut self, _w: &mut World, _s: &mut crate::scene::SystemRegistrar) {}
+            fn on_exit(&mut self, _world: &mut World) {}
+        }
+        let mut app = App::new();
+        app.set_scene(Box::new(Base));
+        app.push_scene(Box::new(Overlay));
+        app.update(1.0 / 60.0);
+        app.update(1.0 / 60.0);
+        assert_eq!(app.world.resource::<Counter>().unwrap().0, 2);
+    }
+
+    /// A panicked App system that sits after a popped overlay's systems keeps its "disabled" mark:
+    /// Pop shifts its index down past the removed entries instead of dropping it.
+    #[test]
+    fn a_panicked_app_system_stays_disabled_across_a_pop() {
+        struct Base;
+        impl Scene for Base {
+            fn on_enter(&mut self, world: &mut World, _s: &mut crate::scene::SystemRegistrar) {
+                world.insert_resource(Counter::default());
+            }
+            fn on_exit(&mut self, _world: &mut World) {}
+        }
+        struct Overlay;
+        impl Scene for Overlay {
+            fn on_enter(&mut self, _w: &mut World, systems: &mut crate::scene::SystemRegistrar) {
+                systems.add(CountSystem);
+                systems.add(CountSystem);
+            }
+            fn on_exit(&mut self, _world: &mut World) {}
+        }
+        /// Counts its runs, then panics.
+        struct CountThenPanic;
+        impl System for CountThenPanic {
+            fn run(&mut self, world: &mut World, _dt: f32) {
+                world.resource_mut::<Counter>().unwrap().0 += 100;
+                panic!("intentional test panic");
+            }
+        }
+        let mut app = App::new();
+        app.set_scene(Box::new(Base));
+        app.push_scene(Box::new(Overlay));
+        app.add_system(CountThenPanic);
+        app.update(1.0 / 60.0); // overlay counts 2, then the App system panics once
+        app.pop_scene();
+        app.update(1.0 / 60.0);
+        app.update(1.0 / 60.0);
+        assert_eq!(
+            app.world.resource::<Counter>().unwrap().0,
+            102,
+            "the panicked system must stay disabled after the pop"
+        );
+    }
+
+    /// `LoadProgress` counts loads, not requests: the same image requested twice is one load, and
+    /// an image already loaded before a scene reset completes nothing new. Either used to leave
+    /// `loaded < total` forever, so a loading screen never finished.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn load_progress_completes_for_repeated_and_cached_requests() {
+        struct Empty;
+        impl Scene for Empty {
+            fn on_enter(&mut self, _w: &mut World, _s: &mut crate::scene::SystemRegistrar) {}
+            fn on_exit(&mut self, _world: &mut World) {}
+        }
+        let dir = std::env::temp_dir().join(format!("load_progress_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hero.png");
+        let mut png = Vec::new();
+        image::RgbaImage::new(2, 2)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&file, png).unwrap();
+        let path = file.to_string_lossy().to_string();
+
+        let mut app = App::new();
+        app.load_image_async(path.clone());
+        app.load_image_async(path.clone());
+        let first_total = app.world.resource::<LoadProgress>().unwrap().total;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !app.world.resource::<LoadProgress>().unwrap().is_complete()
+            && std::time::Instant::now() < deadline
+        {
+            app.update(1.0 / 60.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let first = app
+            .world
+            .resource::<LoadProgress>()
+            .map(|p| (p.loaded, p.total));
+
+        app.set_scene(Box::new(Empty));
+        app.load_image_async(path);
+        let after_reset = app
+            .world
+            .resource::<LoadProgress>()
+            .map(|p| (p.loaded, p.total));
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(first_total, 1, "two requests for one image are one load");
+        assert_eq!(first, Some((1, 1)));
+        assert_eq!(
+            after_reset,
+            Some((0, 0)),
+            "a cached image is not a new load"
+        );
+    }
+
+    /// Pop removes the popped scene's own systems, not the last N by position. An App system added
+    /// while the overlay was open used to be removed in its place, leaving the overlay's system
+    /// running after `on_exit`.
+    #[test]
+    fn pop_removes_the_popped_scenes_systems_and_keeps_an_app_system_added_later() {
+        #[derive(Default)]
+        struct Hits {
+            overlay: u32,
+            app: u32,
+        }
+        struct OverlaySystem;
+        impl System for OverlaySystem {
+            fn run(&mut self, world: &mut World, _dt: f32) {
+                world.resource_mut::<Hits>().unwrap().overlay += 1;
+            }
+        }
+        struct AppSystem;
+        impl System for AppSystem {
+            fn run(&mut self, world: &mut World, _dt: f32) {
+                world.resource_mut::<Hits>().unwrap().app += 1;
+            }
+        }
+        struct Base;
+        impl Scene for Base {
+            fn on_enter(&mut self, world: &mut World, _s: &mut crate::scene::SystemRegistrar) {
+                world.insert_resource(Hits::default());
+            }
+            fn on_exit(&mut self, _world: &mut World) {}
+        }
+        struct Overlay;
+        impl Scene for Overlay {
+            fn on_enter(&mut self, _w: &mut World, systems: &mut crate::scene::SystemRegistrar) {
+                // Both registration paths, so each must stamp the owner.
+                systems.add(OverlaySystem);
+                systems.add_labeled(
+                    OverlaySystem,
+                    crate::ecs::schedule::SystemConfig::new().label("overlay"),
+                );
+            }
+            fn on_exit(&mut self, _world: &mut World) {}
+        }
+
+        let mut app = App::new();
+        app.set_scene(Box::new(Base));
+        app.push_scene(Box::new(Overlay));
+        app.add_system(AppSystem);
+        app.update(1.0 / 60.0);
+        app.pop_scene();
+        app.update(1.0 / 60.0);
+        app.update(1.0 / 60.0);
+
+        let hits = app.world.resource::<Hits>().unwrap();
+        assert_eq!(
+            hits.overlay, 2,
+            "the popped overlay's systems must stop with them"
+        );
+        assert_eq!(
+            hits.app, 3,
+            "an App system added later must survive the pop"
         );
     }
 

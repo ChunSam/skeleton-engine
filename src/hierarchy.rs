@@ -50,7 +50,9 @@ impl GlobalTransform {
 
 /// Attaches `child` to `parent`.
 ///
-/// Manages the `Parent` component and the `Children` list simultaneously.
+/// Manages the `Parent` component and the `Children` list simultaneously. A child that already has
+/// another parent is removed from that parent's `Children` first. An edge that would close a cycle
+/// is refused with a warning.
 pub fn attach(world: &mut World, child: Entity, parent: Entity) {
     if child == parent {
         log::warn!("hierarchy::attach: cannot attach an entity to itself ({child:?}); ignoring");
@@ -66,6 +68,13 @@ pub fn attach(world: &mut World, child: Entity, parent: Entity) {
              cycle — ignoring"
         );
         return;
+    }
+    // Moving from another parent: drop the child from that parent's list first, or it stays in
+    // both and a recursive delete of the old parent takes the moved child with it.
+    if let Some(old) = world.get::<Parent>(child).map(|p| p.0) {
+        if old != parent {
+            detach(world, child);
+        }
     }
     world.add_component(child, Parent(parent));
     let mut children = world
@@ -102,7 +111,7 @@ pub fn detach(world: &mut World, child: Entity) {
 /// graph left inconsistent by a raw `World::despawn` does not produce phantom entries.
 ///
 /// A cycle would make this loop forever if the graph could hold one; [`reparent`] is the only
-/// public way to move an entity and it refuses cycles, and [`attach`] refuses self-attachment.
+/// public way to move an entity and it refuses cycles, and so does [`attach`].
 pub fn descendants(world: &World, root: Entity) -> Vec<Entity> {
     let mut out = Vec::new();
     let mut frontier = vec![root];
@@ -160,8 +169,25 @@ pub fn world_to_local_position(world: &World, child: Entity, world_pos: Vec2) ->
     let Some(pg) = world.get::<GlobalTransform>(parent) else {
         return world_pos;
     };
-    let v = pg.to_matrix().inverse() * glam::Vec4::new(world_pos.x, world_pos.y, 0.0, 1.0);
+    let Some(inv) = invertible(pg) else {
+        // A zero-scale parent maps every local position to one point, so no local position puts
+        // the child at `world_pos`; inverting it would store NaN. Fall back as for "no parent".
+        return world_pos;
+    };
+    let v = inv * glam::Vec4::new(world_pos.x, world_pos.y, 0.0, 1.0);
     Vec2::new(v.x, v.y)
+}
+
+/// The inverse of a composed transform's matrix, or `None` when it has none (a zero or non-finite
+/// scale) or the inverse is not finite.
+fn invertible(g: &GlobalTransform) -> Option<Mat4> {
+    let m = g.to_matrix();
+    let det = m.determinant();
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    let inv = m.inverse();
+    inv.is_finite().then_some(inv)
 }
 
 /// [`reparent`], but the child stays where it is **on screen**: its local `Transform.position` is
@@ -171,7 +197,8 @@ pub fn world_to_local_position(world: &World, child: Entity, world_pos: Vec2) ->
 /// `(500, 300)` jumps to `(1000, 616)`. That is right for code that means an offset and wrong for a
 /// drag someone just performed, which is why the editor's Scene tree calls this one (v0.156.25).
 ///
-/// Returns what `reparent` returns; a refused move changes nothing at all. The world position is
+/// Returns what `reparent` returns; a refused move changes nothing at all. A new parent whose
+/// composed transform is singular (zero scale) is refused too. The world position is
 /// read from `GlobalTransform` when the hierarchy has composed one, else from `Transform` — so a
 /// child whose parent moved since the last `HierarchySystem` pass is preserved at where it was
 /// last **drawn**, which is what the person dragging it sees.
@@ -180,6 +207,20 @@ pub fn reparent_keeping_world_position(
     child: Entity,
     new_parent: Option<Entity>,
 ) -> bool {
+    // A parent whose transform cannot be inverted (zero scale) has no local position that keeps
+    // the child where it is; refuse rather than move it and store NaN or a jump.
+    if let Some(p) = new_parent {
+        if world
+            .get::<GlobalTransform>(p)
+            .is_some_and(|g| invertible(g).is_none())
+        {
+            log::warn!(
+                "hierarchy::reparent_keeping_world_position: {p:?} has a singular transform; \
+                 ignoring"
+            );
+            return false;
+        }
+    }
     let before = world
         .get::<GlobalTransform>(child)
         .map(|g| g.position)
@@ -199,7 +240,7 @@ pub fn reparent_keeping_world_position(
 /// Re-parents `child` under `new_parent` (or detaches it to a root when `new_parent` is `None`),
 /// maintaining both the `Parent` and `Children` lists and **preventing cycles**.
 ///
-/// Unlike the low-level [`attach`] (which only guards against self-attachment), this is safe to
+/// Unlike the low-level [`attach`] (which refuses cycles but reports nothing), this is safe to
 /// drive from arbitrary UI — e.g. the editor's drag-to-reparent — because it returns `false` and
 /// makes no change instead of corrupting the graph when the move would:
 /// - create a cycle (`new_parent == child`, or `new_parent` is a descendant of `child`), or
@@ -487,6 +528,65 @@ mod tests {
         );
         assert_eq!(world.get::<Parent>(a).map(|p| p.0), Some(b));
         assert_eq!(world.get::<Parent>(b).map(|p| p.0), Some(c));
+    }
+
+    #[test]
+    fn attaching_to_a_new_parent_leaves_the_old_parents_children() {
+        let mut world = World::new();
+        let a = world.spawn();
+        let b = world.spawn();
+        let c = world.spawn();
+        attach(&mut world, c, a);
+        attach(&mut world, c, b);
+
+        let a_children = world.get::<Children>(a).map(|ch| ch.0.clone());
+        assert!(
+            a_children.is_none_or(|ch| !ch.contains(&c)),
+            "the old parent must not keep the moved child"
+        );
+        despawn_recursive(&mut world, a);
+        assert!(
+            world.is_alive(c),
+            "deleting the old parent must not take the moved child"
+        );
+        assert_eq!(
+            world.get::<Children>(b).map(|ch| ch.0.clone()),
+            Some(vec![c])
+        );
+    }
+
+    #[test]
+    fn a_zero_scale_parent_is_refused_and_never_stores_nan() {
+        let mut world = World::new();
+        let parent = world.spawn();
+        world.add_component(
+            parent,
+            GlobalTransform {
+                position: Vec2::new(100.0, 0.0),
+                scale: Vec2::ZERO,
+                rotation: 0.0,
+                z: 0.0,
+            },
+        );
+        let child = world.spawn();
+        world.add_component(child, Transform::new(Vec2::new(30.0, 40.0), Vec2::ONE, 0.0));
+
+        let moved = reparent_keeping_world_position(&mut world, child, Some(parent));
+        // The raw conversion too, for a child `attach` put under the singular parent anyway.
+        let other = world.spawn();
+        attach(&mut world, other, parent);
+        let local = world_to_local_position(&world, other, Vec2::new(5.0, 5.0));
+
+        assert!(!moved, "a singular parent must be refused");
+        assert!(
+            world.get::<Parent>(child).is_none(),
+            "a refused move changes nothing"
+        );
+        assert_eq!(
+            world.get::<Transform>(child).unwrap().position,
+            Vec2::new(30.0, 40.0)
+        );
+        assert!(local.is_finite());
     }
 
     fn pos(world: &World, e: Entity) -> Vec2 {

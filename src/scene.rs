@@ -13,6 +13,8 @@ pub struct SystemRegistrar<'a> {
     /// Number of permanent tail built-in systems at the end of `systems`.
     /// New systems are inserted at `systems.len() - tail_count` so built-ins stay last.
     tail_count: usize,
+    /// The entering scene's token, stamped on every system it registers.
+    owner: u64,
 }
 
 impl<'a> SystemRegistrar<'a> {
@@ -24,11 +26,13 @@ impl<'a> SystemRegistrar<'a> {
         systems: &'a mut Vec<Box<dyn System>>,
         configs: &'a mut Vec<SystemConfig>,
         tail_count: usize,
+        owner: u64,
     ) -> Self {
         Self {
             systems,
             configs,
             tail_count,
+            owner,
         }
     }
 
@@ -36,7 +40,13 @@ impl<'a> SystemRegistrar<'a> {
     pub fn add(&mut self, system: impl System + 'static) {
         let insert_at = self.systems.len().saturating_sub(self.tail_count);
         self.systems.insert(insert_at, Box::new(system));
-        self.configs.insert(insert_at, SystemConfig::default());
+        self.configs.insert(
+            insert_at,
+            SystemConfig {
+                owner: self.owner,
+                ..SystemConfig::default()
+            },
+        );
     }
 
     /// Registers a system with labels/ordering via [`SystemConfig`].
@@ -58,7 +68,8 @@ impl<'a> SystemRegistrar<'a> {
     /// # fn on_exit(&mut self, _: &mut World) {}
     /// # }
     /// ```
-    pub fn add_labeled(&mut self, system: impl System + 'static, config: SystemConfig) {
+    pub fn add_labeled(&mut self, system: impl System + 'static, mut config: SystemConfig) {
+        config.owner = self.owner;
         let insert_at = self.systems.len().saturating_sub(self.tail_count);
         self.systems.insert(insert_at, Box::new(system));
         self.configs.insert(insert_at, config);
@@ -90,9 +101,13 @@ pub trait Scene: 'static {
 pub enum SceneCmd {
     /// Clears the entire scene stack and replaces it with a new scene (includes world reset).
     Replace(Box<dyn Scene>),
-    /// Pushes a new scene on top of the current one (world is preserved; useful for pause menus).
+    /// Pushes a new scene on top of the current one. The world is preserved, and **the systems of
+    /// the scenes beneath keep running** — a pause menu gates its gameplay on its own state (as
+    /// `rpg_quest_game`'s `Where::Paused` does), or disables a system set with
+    /// `App::set_enabled`.
     Push(Box<dyn Scene>),
-    /// Pops the top scene off the stack.
+    /// Pops the top scene off the stack: runs its `on_exit` and removes exactly the systems it
+    /// registered, wherever they sit. Systems added with `App::add_system` meanwhile stay.
     Pop,
 }
 

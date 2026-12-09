@@ -238,9 +238,9 @@ impl TextRenderer {
         };
         let scale_factor = world
             .resource::<DisplayScaleFactor>()
-            .map(|s| s.0)
-            .unwrap_or(1.0)
-            .max(1.0);
+            .copied()
+            .unwrap_or_default()
+            .render_scale();
         // Design-resolution letterbox: map design-space text into the centered window sub-rect
         // (identity when no DesignResolution is set). `px_scale`/`px_offset` are in logical pixels;
         // `scale_factor` then takes logical → physical for crisp device-resolution glyphs.

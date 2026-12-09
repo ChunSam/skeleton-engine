@@ -188,6 +188,63 @@ impl TextureCache {
         }
     }
 
+    /// Every cached texture whose format is not the default sRGB, with **all** the cache keys
+    /// that share it — what a new device must re-create with the same format. Grouped because
+    /// the spellings of one file (as requested, and canonical) are one texture, and only some of
+    /// them may still resolve once the file is gone.
+    pub(crate) fn non_default_formats(&self) -> Vec<(Vec<String>, wgpu::TextureFormat)> {
+        let mut groups: Vec<(*const Texture, Vec<String>, wgpu::TextureFormat)> = Vec::new();
+        for (key, tex) in &self.texture_cache {
+            let format = tex.texture.format();
+            if format == wgpu::TextureFormat::Rgba8UnormSrgb {
+                continue;
+            }
+            let ptr = Arc::as_ptr(tex);
+            match groups.iter_mut().find(|(p, _, _)| *p == ptr) {
+                Some((_, keys, _)) => keys.push(key.clone()),
+                None => groups.push((ptr, vec![key.clone()], format)),
+            }
+        }
+        groups.into_iter().map(|(_, k, f)| (k, f)).collect()
+    }
+
+    /// Uploads already-decoded pixels in `format` under every key in `keys` (and their file
+    /// aliases), as one texture.
+    pub(crate) fn upload_image_with_format(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        keys: &[String],
+        asset: &crate::asset::ImageAsset,
+        format: wgpu::TextureFormat,
+    ) {
+        let key = keys.first().map(String::as_str).unwrap_or("");
+        let tex = Arc::new(Texture::from_rgba_with_format(
+            device,
+            queue,
+            &self.texture_layout,
+            &asset.data,
+            asset.width,
+            asset.height,
+            Some(key),
+            format,
+        ));
+        for k in keys {
+            for alias in file_texture_aliases(k) {
+                self.texture_cache.insert(alias, Arc::clone(&tex));
+            }
+        }
+    }
+
+    /// Points every key in `keys` at the texture `existing` names, if it is cached.
+    pub(crate) fn alias_texture(&mut self, existing: &str, keys: &[String]) {
+        if let Some(tex) = self.texture_cache.get(existing).cloned() {
+            for k in keys {
+                self.texture_cache.insert(k.clone(), Arc::clone(&tex));
+            }
+        }
+    }
+
     pub(crate) fn load_texture_from_image(
         &mut self,
         device: &wgpu::Device,
@@ -267,6 +324,26 @@ impl TextureCache {
 impl SpriteRenderer {
     pub(crate) fn has_texture_key(&self, key: &str) -> bool {
         self.texture_cache.has_texture_key(key)
+    }
+
+    pub(crate) fn non_default_formats(&self) -> Vec<(Vec<String>, wgpu::TextureFormat)> {
+        self.texture_cache.non_default_formats()
+    }
+
+    pub(crate) fn upload_image_with_format(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        keys: &[String],
+        asset: &crate::asset::ImageAsset,
+        format: wgpu::TextureFormat,
+    ) {
+        self.texture_cache
+            .upload_image_with_format(device, queue, keys, asset, format);
+    }
+
+    pub(crate) fn alias_texture(&mut self, existing: &str, keys: &[String]) {
+        self.texture_cache.alias_texture(existing, keys);
     }
 
     pub fn load_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &str) {

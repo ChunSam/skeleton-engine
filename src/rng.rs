@@ -61,7 +61,10 @@ impl Rng {
         if hi <= lo {
             return lo;
         }
-        lo + (self.next_u64() % (hi - lo) as u64) as i32
+        // The span in i64: `hi - lo` in i32 overflows for `range(i32::MIN, i32::MAX)`. Any span
+        // that fits in i32 gives the same value as before, so seeded streams are unchanged.
+        let span = (hi as i64 - lo as i64) as u64;
+        (lo as i64 + (self.next_u64() % span) as i64) as i32
     }
 
     /// A uniform `f32` in `[0.0, 1.0)` (24 bits of mantissa precision).
@@ -163,7 +166,8 @@ impl<T> WeightedTable<T> {
         self.entries.is_empty()
     }
 
-    /// The sum of all entry weights (`0.0` when empty).
+    /// The sum of all entry weights (`0.0` when empty). `f32::INFINITY` when finite weights sum
+    /// past `f32::MAX`; drawing still respects the weights.
     pub fn total_weight(&self) -> f32 {
         self.total
     }
@@ -173,6 +177,21 @@ impl<T> WeightedTable<T> {
     pub fn pick_index(&self, rng: &mut Rng) -> Option<usize> {
         if self.entries.is_empty() {
             return None;
+        }
+        if !self.total.is_finite() {
+            // Finite weights summed past `f32::MAX` (two `f32::MAX` entries) make `total` infinite,
+            // and `unit * inf` would push every draw to the last entry. Draw in f64, which cannot
+            // overflow on any count of f32 weights. Finite tables keep the f32 path below, so
+            // seeded draws are unchanged.
+            let total: f64 = self.entries.iter().map(|(_, w)| *w as f64).sum();
+            let mut r = rng.f32_unit() as f64 * total;
+            for (i, (_, w)) in self.entries.iter().enumerate() {
+                r -= *w as f64;
+                if r < 0.0 {
+                    return Some(i);
+                }
+            }
+            return Some(self.entries.len() - 1);
         }
         let mut r = rng.f32_unit() * self.total;
         for (i, (_, w)) in self.entries.iter().enumerate() {
@@ -345,5 +364,51 @@ mod tests {
         let s1: Vec<_> = (0..50).map(|_| table.pick(&mut r1).copied()).collect();
         let s2: Vec<_> = (0..50).map(|_| table.pick(&mut r2).copied()).collect();
         assert_eq!(s1, s2);
+    }
+
+    /// A span past `i32::MAX` must be drawn in wide arithmetic. In release the old `hi - lo` wrapped
+    /// silently, so pin the exact values as well as the bounds.
+    #[test]
+    fn a_span_wider_than_i32_draws_the_widened_values() {
+        let (lo, hi) = (-10, i32::MAX);
+        let mut rng = Rng::new(3);
+        let mut twin = Rng::new(3);
+        let span = (hi as i64 - lo as i64) as u64;
+        for _ in 0..64 {
+            let v = rng.range(lo, hi);
+            let want = (lo as i64 + (twin.next_u64() % span) as i64) as i32;
+            assert_eq!(v, want);
+            assert!((lo..hi).contains(&v));
+        }
+    }
+
+    #[test]
+    fn range_spans_the_whole_i32_domain_without_overflow() {
+        let mut rng = Rng::new(3);
+        let mut saw_negative = false;
+        let mut saw_positive = false;
+        for _ in 0..64 {
+            let v = rng.range(i32::MIN, i32::MAX);
+            assert!(v < i32::MAX);
+            saw_negative |= v < 0;
+            saw_positive |= v > 0;
+        }
+        assert!(
+            saw_negative && saw_positive,
+            "the draw must cover both halves"
+        );
+    }
+
+    #[test]
+    fn weights_whose_sum_overflows_f32_still_draw_every_entry() {
+        let table = WeightedTable::new().with('a', f32::MAX).with('b', f32::MAX);
+        let mut rng = Rng::new(9);
+        let a = (0..200)
+            .filter(|_| table.pick(&mut rng) == Some(&'a'))
+            .count();
+        assert!(
+            (50..150).contains(&a),
+            "two equal weights must split roughly evenly, got {a}/200 for the first"
+        );
     }
 }
