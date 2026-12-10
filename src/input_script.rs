@@ -160,7 +160,8 @@ impl InputScript {
     /// ```
     ///
     /// Keys are named as in [`winit::keyboard::KeyCode`] (`"KeyA"`, `"Digit1"`, `"Space"`,
-    /// `"ArrowUp"`, `"Escape"`, …) and buttons as `"Left"`, `"Right"` or `"Middle"`. An
+    /// `"ArrowUp"`, `"Escape"`, …) and buttons as `"Left"`, `"Right"`, `"Middle"`, `"Back"` or
+    /// `"Forward"`. An
     /// unknown name is an error rather than a silently dropped event — a typo in a
     /// verification script would otherwise look like a failing feature.
     pub fn from_ron_str(ron_text: &str) -> Result<Self, InputScriptError> {
@@ -243,16 +244,23 @@ impl InputScript {
                 match event.action.clone() {
                     InputAction::KeyDown(k) => input.press(k),
                     InputAction::KeyUp(k) => input.release(k),
+                    // A tap on something a `KeyDown`/`MouseDown` already holds changes nothing:
+                    // queuing its release would end the hold on the next frame, which is how
+                    // "hold to walk, tap the same key" used to stop the walk.
                     InputAction::KeyPress(k) => {
-                        input.press(k);
-                        self.pending_keys.push(k);
+                        if !input.is_pressed(k) {
+                            input.press(k);
+                            self.pending_keys.push(k);
+                        }
                     }
                     InputAction::MouseMove(p) => input.set_cursor(p),
                     InputAction::MouseDown(b) => input.press_mouse(b),
                     InputAction::MouseUp(b) => input.release_mouse(b),
                     InputAction::Click(b) => {
-                        input.press_mouse(b);
-                        self.pending_buttons.push(b);
+                        if !input.is_mouse_pressed(b) {
+                            input.press_mouse(b);
+                            self.pending_buttons.push(b);
+                        }
                     }
                     InputAction::Scroll(d) => input.add_scroll(d),
                     InputAction::Quit => quit = true,
@@ -766,6 +774,44 @@ mod tests {
         script.frame = 4;
         script.apply(&mut world);
         assert!(input(&world).is_pressed(KeyCode::KeyA));
+    }
+
+    /// `Click("Back")` parsed, but `InputState` tracked only three buttons, so the click was a
+    /// silent no-op — a selftest using it passed while the game never saw it.
+    #[test]
+    fn a_scripted_side_button_click_reaches_the_game() {
+        let mut world = world_with_input();
+        let mut script = InputScript::from_ron_str(
+            r#"(events: [(frame: 0, action: Click("Back")), (frame: 0, action: Click("Forward"))])"#,
+        )
+        .expect("parse");
+        script.apply(&mut world);
+        assert!(input(&world).mouse_just_pressed(MouseButton::Back));
+        assert!(input(&world).is_mouse_pressed(MouseButton::Forward));
+        flush(&mut world);
+        script.apply(&mut world);
+        assert!(input(&world).mouse_just_released(MouseButton::Back));
+    }
+
+    /// Hold to walk, tap the same key: the hold must survive the tap.
+    #[test]
+    fn a_tap_on_a_held_key_does_not_end_the_hold() {
+        let mut world = world_with_input();
+        let mut script = InputScript::new([
+            (0, InputAction::KeyDown(KeyCode::KeyD)),
+            (1, InputAction::KeyPress(KeyCode::KeyD)),
+            (0, InputAction::MouseDown(MouseButton::Left)),
+            (1, InputAction::Click(MouseButton::Left)),
+        ]);
+        for _ in 0..4 {
+            script.apply(&mut world);
+            flush(&mut world);
+        }
+        assert!(
+            input(&world).is_pressed(KeyCode::KeyD),
+            "the tap ended the hold"
+        );
+        assert!(input(&world).is_mouse_pressed(MouseButton::Left));
     }
 
     #[test]

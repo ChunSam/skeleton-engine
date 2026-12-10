@@ -235,7 +235,8 @@ physics/collision 3/10, 6 map/pathing 2/12, 7 game logic 3/12, 8 animation 2/11,
 leftovers 3/9 — **51 fix-now, 80 backlog, all read-derived.** The read phase is complete. **Group 1's 11 fix-now rows closed in v0.160.0**,
 which also closes group 2's `hierarchy::attach` cycle row (the two overlapped). **Group 2's other
 15 closed in v0.160.1**, which also closes group 4's egui key-release row (the other overlap).
-**Group 3's 6 fix-now rows and 4 of its 6 backlog rows closed in v0.161.0.**
+**Group 3's 6 fix-now rows and 4 of its 6 backlog rows closed in v0.161.0; group 4's other 4
+fix-now rows and 6 of its 10 backlog rows in v0.161.1.**
 
 **The 2026-09-11 audio review closed in v0.159.5, all 9 rows**, including the measured crossfade
 fix; the later channel-transition analysis finding is fixed too. The editor continuation
@@ -445,7 +446,7 @@ Native name resolution is still unbounded (std offers no timeout for it).
 | ~~**A NaN stamp passes `t <= back.t`** and breaks ordering (no hang). Not reachable with the example's clock.~~ **DONE v0.161.0** — non-finite stamps are ignored; test `snapshot_buffer_ignores_a_non_finite_stamp` | `src/network/snapshot.rs:71` | Unit test |
 | **(UNMEASURED)** `poll()` builds a new `Vec` via `drain(..).collect()` on frames with events. | `src/network/system.rs:33`, `native.rs:276` | Allocation-counting test (`alloc-measure`) |
 
-### Open — the 2026-12-08 input review (group 4)
+### Fix-now closed in v0.161.1 — the 2026-12-08 input review (group 4)
 
 Group 4 of the same plan: **8 files / 2,988 lines** (`src/input/*`, `input_buffer.rs`,
 `input_script.rs`), read in full with inline tests by the same read-only Claude pass (Opus 5.5,
@@ -457,29 +458,43 @@ hold — marked *(re-read)*. The egui key-release row **duplicates group 2's `wi
 fix once. Found sound: `state.rs` press/release edges and `flush` order, and `input_script`'s RON
 parsing (bad input returns `Err`, no panic), frame ordering and stable sort.
 
-**Fix now — wrong behaviour (5)**
+**Fix now — wrong behaviour (5) — all closed (one in v0.160.1, four in v0.161.1)**, plus six of
+the ten backlog rows. Each fix has a unit test that was seen to fail with the fix reverted (ten
+sabotages, plus four for two Codex passes that found the takeoff latch wrongly armed by a coyote jump,
+too short under a short coyote window or one 100 ms frame, and the pinch's zero-distance sentinel).
+⚠️ Accepted limit: a jump blocked by a ceiling that lands with no airborne report can lose a press
+made during the 0.1 s grace — a boolean ground report cannot tell that landing from stale contact. Two rows were settled differently from how they were filed:
+
+- **`Click("Back")`/`"Forward"`** — fixed by **tracking** the two side buttons in `InputState`
+  rather than rejecting the names, so a real mouse's side buttons work too.
+- **gilrs panic** — on the panic path every slot is gilrs's (gilrs is never started on macOS), so
+  the helper disconnects all pads; the panic itself is still by-eye on hardware.
+
+⚠️ Not run: real hardware for the gilrs panic, a touch device, and a Retina trackpad — each is
+settled by a unit test of the extracted rule, not by eyes.
+
 
 | Item | Where | What settles it |
 |---|---|---|
-| *(re-read)* **`just_pressed_with_gamepad` is level-triggered for axis bindings.** Documented, but against its name: a stick-bound menu "down" fires every frame while held (60 rows/s); the same action on a key moves one row. | `src/input/map.rs:242-244` | Unit test: axis held at 0.8 across a `flush` must not report `true` twice |
-| **A gilrs panic leaves gamepad slots held.** The handler sets `self.gilrs = None` but never clears `GamepadState`; a button or stick held at that moment stays held for the session. | `src/app/window.rs:914-919`, `src/input/gamepad.rs:113-117` | Unit test on a slot-clearing helper; the panic path by eye on hardware |
+| ~~*(re-read)* **`just_pressed_with_gamepad` is level-triggered for axis bindings.** Documented, but against its name: a stick-bound menu "down" fires every frame while held (60 rows/s); the same action on a key moves one row.~~ **DONE v0.161.1** — `GamepadState` snapshots axes at `flush`; an axis binding is just-pressed/released on the crossing. Test `a_held_axis_is_just_pressed_once_and_just_released_once` | `src/input/map.rs:242-244` | Unit test: axis held at 0.8 across a `flush` must not report `true` twice |
+| ~~**A gilrs panic leaves gamepad slots held.** The handler sets `self.gilrs = None` but never clears `GamepadState`; a button or stick held at that moment stays held for the session.~~ **DONE v0.161.1** — `GamepadState::disconnect_all` on the panic path. Test `disconnecting_all_pads_releases_what_they_held` | `src/app/window.rs:914-919`, `src/input/gamepad.rs:113-117` | Unit test on a slot-clearing helper; the panic path by eye on hardware |
 | ~~*(re-read)* **egui keyboard capture drops key releases** — same defect as group 2's row; the mouse path already guards this (`window.rs:372-376`).~~ **DONE v0.160.1** with group 2 — `forwards_key_event`. | `src/app/window.rs:245-265` | Eyes in the docked editor, or a unit test on an extracted predicate |
-| *(re-read)* **`input_script` accepts `Click("Back")` / `"Forward"` but `InputState` tracks only three buttons**, so the action is a silent no-op — against the file's own "unknown names are errors" rule (`:163-165`). A selftest using it passes while the game never sees a click. | `src/input_script.rs:440-448`, `src/input/state.rs:242-249` | Unit test: `from_ron_str` with `Click("Back")` errors (or the button is tracked) |
-| *(re-read)* **`pinch_delta` is overwritten, not accumulated.** Two finger moves in one frame keep only the last; pinch speed depends on the device's event rate. | `src/input/touch.rs:100-119, 208-210` | Unit test: both fingers spread 10 in one frame gives 20 |
+| ~~*(re-read)* **`input_script` accepts `Click("Back")` / `"Forward"` but `InputState` tracks only three buttons**, so the action is a silent no-op — against the file's own "unknown names are errors" rule (`:163-165`). A selftest using it passes while the game never sees a click.~~ **DONE v0.161.1** — Back/Forward tracked. Test `a_scripted_side_button_click_reaches_the_game` | `src/input_script.rs:440-448`, `src/input/state.rs:242-249` | Unit test: `from_ron_str` with `Click("Back")` errors (or the button is tracked) |
+| ~~*(re-read)* **`pinch_delta` is overwritten, not accumulated.** Two finger moves in one frame keep only the last; pinch speed depends on the device's event rate.~~ **DONE v0.161.1** — accumulated, and seeded when the second finger lands. Test `pinch_delta_accumulates_every_move_in_a_frame` | `src/input/touch.rs:100-119, 208-210` | Unit test: both fingers spread 10 in one frame gives 20 |
 
-**Backlog (10)**
+**Backlog (10) — six closed in v0.161.1; open: macOS slot order, the two hardware hypotheses, macOS allocation**
 
 | Item | Where | What settles it |
 |---|---|---|
 | **macOS gamepad slots follow list order**, so unplugging pad 0 shifts pad 1 into slot 0 (P2 drives P1) and fakes edges; gilrs pins slots by id. cfg drift. | `src/input/gamepad_macos.rs:32-47` vs `gamepad.rs:174-185` | Eyes, macOS with two pads; the diff logic by unit test |
 | **(HYPOTHESIS)** Deadzone may differ by backend — macOS passes raw values, gilrs filters. | `gamepad_macos.rs:130-139` vs `gamepad.rs:202-206` | Eyes: idle axis values on both platforms |
 | **(HYPOTHESIS)** Pads connected before start may never get a `Connected` event, so no slot. | `src/app.rs:202`, `gamepad.rs:174` | Eyes on hardware (Linux/Windows) |
-| **Touch-as-mouse ignores finger identity** — a second finger moves the cursor, and lifting the first releases while the second is down. | `src/app/window.rs:485-495` | Eyes on a touch device, or unit test on an extracted predicate |
-| **Focus loss clears `InputState` but not `TouchState`**; a touch with no `Ended`/`Cancelled` stays active forever. | `src/app/window.rs:520-524` | Eyes on a touch device |
-| **`Cancelled` is handled like `Ended`**, so a system gesture can register a swipe. | `src/app/window.rs:477-478`, `touch.rs:122-127` | Unit test once a cancel path exists |
-| **Trackpad `PixelDelta` is not divided by the scale factor** — scroll is 2× faster on Retina. | `src/app/window.rs:419-420, 429-430, 441` | Eyes on two DPIs |
-| **Coyote time refills after a consumed jump** if the controller still reports grounded one frame late — a mid-air second jump. | `src/input_buffer.rs:105-110, 116-120` | Unit test with the stated grounded/press/tick sequence |
-| **`KeyPress` on a key held by `KeyDown` releases it next frame**, breaking "hold to walk, tap the same key". | `src/input_script.rs:246-249` | Unit test |
+| ~~**Touch-as-mouse ignores finger identity** — a second finger moves the cursor, and lifting the first releases while the second is down.~~ **DONE v0.161.1** — `TouchState::drives_mouse`, first finger only. Test `only_the_first_finger_drives_the_mouse` | `src/app/window.rs:485-495` | Eyes on a touch device, or unit test on an extracted predicate |
+| ~~**Focus loss clears `InputState` but not `TouchState`**; a touch with no `Ended`/`Cancelled` stays active forever.~~ **DONE v0.161.1** — `TouchState::cancel_all` on focus loss. Test `cancel_all_ends_every_active_touch` | `src/app/window.rs:520-524` | Eyes on a touch device |
+| ~~**`Cancelled` is handled like `Ended`**, so a system gesture can register a swipe.~~ **DONE v0.161.1** — `on_touch_cancelled` ends the touch without a swipe. Test `a_cancelled_touch_ends_but_is_not_a_swipe` | `src/app/window.rs:477-478`, `touch.rs:122-127` | Unit test once a cancel path exists |
+| ~~**Trackpad `PixelDelta` is not divided by the scale factor** — scroll is 2× faster on Retina.~~ **DONE v0.161.1** — one `scroll_lines` formula for all three wheel paths. Test `trackpad_scroll_is_measured_in_logical_pixels` | `src/app/window.rs:419-420, 429-430, 441` | Eyes on two DPIs |
+| ~~**Coyote time refills after a consumed jump** if the controller still reports grounded one frame late — a mid-air second jump.~~ **DONE v0.161.1** — after a jump from the ground, a takeoff latch ignores ground contact until airborne (or `TAKEOFF_GRACE_SECS` 0.1 s *and* two ticks). Tests `a_late_ground_report_after_a_jump_does_not_allow_a_second`, `a_blocked_jump_can_jump_again_once_the_takeoff_window_passes` | `src/input_buffer.rs:105-110, 116-120` | Unit test with the stated grounded/press/tick sequence |
+| ~~**`KeyPress` on a key held by `KeyDown` releases it next frame**, breaking "hold to walk, tap the same key".~~ **DONE v0.161.1** — a tap on a held key/button changes nothing. Test `a_tap_on_a_held_key_does_not_end_the_hold` | `src/input_script.rs:246-249` | Unit test |
 | **(UNMEASURED)** macOS builds a `HashSet` + `HashMap` per pad per event-loop wake. | `src/input/gamepad_macos.rs:64, 130` | Allocation-counting test, macOS only |
 
 ### Open — the 2026-12-08 physics/collision review (group 5)

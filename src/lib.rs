@@ -151,7 +151,7 @@ pub use history::History;
 pub use hit_flash::{HitFlash, HitFlashSystem};
 pub use input::AxisBinding;
 pub use input::{GamepadAxis, GamepadButton, GamepadState, InputMap, InputState, TouchState};
-pub use input_buffer::{InputBuffer, DEFAULT_BUFFER_SECS, DEFAULT_COYOTE_SECS};
+pub use input_buffer::{InputBuffer, DEFAULT_BUFFER_SECS, DEFAULT_COYOTE_SECS, TAKEOFF_GRACE_SECS};
 pub use input_script::{
     key_from_name, key_names, mouse_button_from_name, InputAction, InputScript, InputScriptError,
     ScriptedInput,

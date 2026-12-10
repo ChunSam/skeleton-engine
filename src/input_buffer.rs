@@ -40,6 +40,11 @@ pub const DEFAULT_BUFFER_SECS: f32 = 0.12;
 /// still fires.
 pub const DEFAULT_COYOTE_SECS: f32 = 0.10;
 
+/// How long after a jump from the ground a `grounded` reading is treated as stale takeoff contact,
+/// unless an airborne report ends it sooner. About six frames at 60 Hz — longer than any
+/// controller's late contact, short enough that a jump blocked by a ceiling is retried promptly.
+pub const TAKEOFF_GRACE_SECS: f32 = 0.1;
+
 /// A buffered-press + coyote-time gate for a forgiving jump (see the [module docs](crate::input_buffer)).
 ///
 /// Build one with [`InputBuffer::new`] (or [`InputBuffer::default`] for the default windows), then
@@ -69,6 +74,15 @@ pub struct InputBuffer {
     coyote: f32,
     /// Last-fed ground state.
     grounded: bool,
+    /// Set by a successful [`try_consume`](Self::try_consume) from the ground: until the character
+    /// is reported airborne (or [`TAKEOFF_GRACE_SECS`] pass), a `grounded` reading is treated as
+    /// the stale contact a controller reports for a frame after takeoff — it neither refills the
+    /// coyote window nor makes the jump eligible. Without this, that one late frame refilled the
+    /// window and a press a moment later fired a second jump in mid-air.
+    /// `(seconds left, ticks seen)`. Expires only once **both** the grace has passed and two ticks
+    /// have run — the jump frame's own tick plus the stale frame's — so one long frame (the
+    /// engine caps `dt` at 0.1 s, exactly the grace) cannot expire it before the stale report.
+    takeoff: Option<(f32, u8)>,
 }
 
 impl Default for InputBuffer {
@@ -88,6 +102,7 @@ impl InputBuffer {
             since_press: f32::INFINITY,
             coyote: 0.0,
             grounded: false,
+            takeoff: None,
         }
     }
 
@@ -102,8 +117,14 @@ impl InputBuffer {
     /// character is always jump-eligible; the frame it leaves the ground the window begins to decay
     /// in [`tick`](Self::tick). Call this every frame (e.g. with `CharacterController::grounded`),
     /// before [`try_consume`](Self::try_consume).
+    ///
+    /// For a short while after a jump fires, a `grounded` reading is ignored until the character is
+    /// reported airborne — see the takeoff note on [`try_consume`](Self::try_consume).
     pub fn set_grounded(&mut self, grounded: bool) {
-        if grounded {
+        if !grounded {
+            self.takeoff = None;
+        }
+        if grounded && self.takeoff.is_none() {
             self.coyote = self.coyote_secs;
         }
         self.grounded = grounded;
@@ -113,10 +134,26 @@ impl InputBuffer {
     /// consume it and return `true` (the jump fires this frame). Otherwise return `false`. Consuming
     /// clears the press and the coyote window, so a single press yields exactly one jump — no
     /// double-jump from a held/leftover press while airborne.
+    ///
+    /// **Takeoff.** Many controllers still report ground contact for a frame after the jump
+    /// impulse. After a jump *from the ground*, ground contact is ignored until the next airborne
+    /// report — or once [`TAKEOFF_GRACE_SECS`] *and* two ticks have passed, so a jump blocked by a low ceiling does not
+    /// lock jumping out. The grace is fixed rather than tied to `coyote_secs`: a short coyote
+    /// window would otherwise expire it on the jump frame itself.
+    ///
+    /// ⚠️ Known limit: a boolean ground report cannot tell stale contact from a real landing. A
+    /// jump that hits a low ceiling and lands with **no** airborne report in between is treated
+    /// as stale for the rest of the grace, so a press with a buffer window shorter than that can
+    /// be lost. Any `set_grounded(false)` between takeoff and landing ends the grace at once.
     pub fn try_consume(&mut self) -> bool {
         if self.is_buffered() && self.is_coyote_available() {
             self.since_press = f32::INFINITY;
             self.coyote = 0.0;
+            // Only a jump from the ground can be followed by stale ground contact. A coyote
+            // jump is already airborne; latching it would make the real landing look stale.
+            if self.grounded {
+                self.takeoff = Some((TAKEOFF_GRACE_SECS, 0));
+            }
             true
         } else {
             false
@@ -131,6 +168,10 @@ impl InputBuffer {
         self.since_press = (self.since_press + dt).min(f32::MAX);
         if !self.grounded {
             self.coyote = (self.coyote - dt).max(0.0);
+        }
+        if let Some((left, ticks)) = self.takeoff {
+            let (left, ticks) = (left - dt, ticks.saturating_add(1));
+            self.takeoff = (left > 0.0 || ticks < 2).then_some((left, ticks));
         }
     }
 
@@ -153,7 +194,7 @@ impl InputBuffer {
     /// Whether the jump is currently eligible — grounded, or within
     /// [`coyote_secs`](Self::coyote_secs) of having left the ground.
     pub fn is_coyote_available(&self) -> bool {
-        self.grounded || self.coyote > 0.0
+        (self.grounded && self.takeoff.is_none()) || self.coyote > 0.0
     }
 
     /// The last-fed ground state.
@@ -175,6 +216,105 @@ impl InputBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The controller reports ground for one frame after takeoff. That stale frame must not
+    /// refill the coyote window: a press shortly after is a mid-air second jump.
+    #[test]
+    fn a_late_ground_report_after_a_jump_does_not_allow_a_second() {
+        let dt = 1.0 / 60.0;
+        let mut jump = InputBuffer::default();
+        // Frame 1: grounded, press → jump.
+        jump.set_grounded(true);
+        jump.press();
+        assert!(jump.try_consume());
+        jump.tick(dt);
+        // Frame 2: still reported grounded (one frame late), no press.
+        jump.set_grounded(true);
+        assert!(!jump.try_consume());
+        jump.tick(dt);
+        // Frame 3: airborne; the player presses again.
+        jump.set_grounded(false);
+        jump.press();
+        assert!(
+            !jump.try_consume(),
+            "a stale ground frame granted a mid-air jump"
+        );
+        jump.tick(dt);
+    }
+
+    /// The same stale frame with a coyote window shorter than one frame.
+    #[test]
+    fn a_short_coyote_window_still_blocks_the_stale_ground_double_jump() {
+        let dt = 1.0 / 60.0;
+        let mut jump = InputBuffer::new(0.12, 0.01);
+        jump.set_grounded(true);
+        jump.press();
+        assert!(jump.try_consume());
+        jump.tick(dt);
+        jump.set_grounded(true); // stale
+        jump.tick(dt);
+        jump.set_grounded(false);
+        jump.press();
+        assert!(
+            !jump.try_consume(),
+            "a stale ground frame granted a mid-air jump"
+        );
+    }
+
+    /// One 100 ms frame (the engine's `dt` cap, equal to the grace) must not expire the latch
+    /// before the stale ground report it exists for.
+    #[test]
+    fn a_long_frame_does_not_expire_the_takeoff_latch_early() {
+        let dt = 0.1;
+        let mut jump = InputBuffer::default();
+        jump.set_grounded(true);
+        jump.press();
+        assert!(jump.try_consume());
+        jump.tick(dt);
+        jump.set_grounded(true); // stale
+        jump.tick(dt);
+        jump.set_grounded(false);
+        jump.press();
+        assert!(
+            !jump.try_consume(),
+            "a long frame let the stale contact refill coyote time"
+        );
+    }
+
+    /// A coyote jump is taken in the air; landing right after must count as real ground.
+    #[test]
+    fn landing_after_a_coyote_jump_allows_the_next_jump() {
+        let dt = 1.0 / 60.0;
+        let mut jump = InputBuffer::new(0.02, 0.1);
+        jump.set_grounded(true);
+        jump.tick(dt);
+        jump.set_grounded(false); // walked off a ledge
+        jump.press();
+        assert!(jump.try_consume(), "coyote jump");
+        jump.tick(dt);
+        jump.set_grounded(true); // landed at once
+        jump.press();
+        assert!(
+            jump.try_consume(),
+            "the landing was treated as stale contact"
+        );
+    }
+
+    /// A jump that never leaves the ground (a low ceiling) is not locked out for good.
+    #[test]
+    fn a_blocked_jump_can_jump_again_once_the_takeoff_window_passes() {
+        let dt = 1.0 / 60.0;
+        let mut jump = InputBuffer::default();
+        jump.set_grounded(true);
+        jump.press();
+        assert!(jump.try_consume());
+        for _ in 0..10 {
+            jump.tick(dt);
+            jump.set_grounded(true);
+        }
+        jump.press();
+        assert!(jump.try_consume());
+    }
 
     /// Grounded + pressed → an immediate jump (order: set_grounded, press, try_consume, tick).
     #[test]
