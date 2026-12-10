@@ -494,3 +494,39 @@ fn add_spring_joint_creates_with_custom_constants() {
     let h = pw.add_spring_joint(b1, b2, Vec2::ZERO, Vec2::ZERO, 2.0, 50.0, 5.0);
     assert!(pw.impulse_joint_set.get(h.0).is_some());
 }
+
+#[test]
+fn one_way_platform_catches_a_large_single_frame_fall() {
+    // Group-5 row: "one-way platforms test only the pre-move foot height, so a large
+    // single-frame fall (0.1 s hitch) passes through". Character bottom starts 0.5 above a thin
+    // one-way platform's top and asks to fall 5 units in one move — far past the platform.
+    let dt = 0.1;
+    // `platform: false` is the unobstructed control — it proves the move itself happens, so the
+    // "caught" assertion cannot pass merely because `move_character` did nothing.
+    let fall = |half_h: f32, desired: f32, platform: bool| -> f32 {
+        let mut pw = PhysicsWorld::new(Vec2::ZERO);
+        if platform {
+            let (_p, pcol) = pw.add_static_box(Vec2::new(0.0, 1.5 + half_h), 1.0, half_h);
+            pw.set_one_way(pcol, true);
+        }
+        let (crb, ccol) = pw.add_kinematic_box(Vec2::new(0.0, 0.5), 0.5, 0.5);
+        let mut ctrl = CharacterController::new();
+        pw.step(1.0 / 60.0);
+        pw.move_character(&mut ctrl, crb, ccol, Vec2::new(0.0, desired), dt, 1.0);
+        pw.step(1.0 / 60.0);
+        pw.rigid_body(crb).unwrap().translation().y
+    };
+    for (half_h, desired) in [(0.5_f32, 5.0_f32), (0.05, 5.0), (0.05, 50.0)] {
+        let free = fall(half_h, desired, false);
+        assert!(
+            (free - (0.5 + desired)).abs() < 0.05,
+            "control: with no platform the character must fall the full {desired}, got y = {free}"
+        );
+        let y = fall(half_h, desired, true);
+        assert!(
+            (0.9..1.05).contains(&y),
+            "half_h {half_h}, fall {desired}: one-way platform must catch the fall on its top \
+             (centre ≈ 1.0), got y = {y}"
+        );
+    }
+}

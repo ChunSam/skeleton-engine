@@ -65,6 +65,18 @@ impl SpatialGrid {
 
 // ─── Internal intersection helpers ──────────────────────────────────────────────────────
 
+/// `|a - b| <= r`, computed in `f64`.
+///
+/// `Vec2::length()` squares in `f32`, which overflows to infinity once a distance passes
+/// ~1.8e19 — and huge-but-finite colliders (radius 1e30) are valid, so a query well inside one
+/// was reported as a miss. Every finite `f32` difference squared fits in `f64` (≤ ~4.6e77).
+/// A negative `r` is never within (matching the old `length() <= r`); NaN compares false.
+fn within(a: Vec2, b: Vec2, r: f64) -> bool {
+    let dx = a.x as f64 - b.x as f64;
+    let dy = a.y as f64 - b.y as f64;
+    r >= 0.0 && dx * dx + dy * dy <= r * r
+}
+
 /// Tests whether the query circle (center, radius) overlaps a collider.
 fn circle_hits_collider(
     query_center: Vec2,
@@ -73,10 +85,11 @@ fn circle_hits_collider(
     collider: Collider,
 ) -> bool {
     match collider {
-        Collider::Circle { radius } => {
-            let dist = (query_center - entity_center).length();
-            dist <= query_radius + radius
-        }
+        Collider::Circle { radius } => within(
+            query_center,
+            entity_center,
+            query_radius as f64 + radius as f64,
+        ),
         Collider::Aabb { half_extents } => {
             // Circle vs AABB: minimum distance from circle center to AABB ≤ radius
             let aabb_min = entity_center - half_extents;
@@ -85,7 +98,7 @@ fn circle_hits_collider(
                 query_center.x.clamp(aabb_min.x, aabb_max.x),
                 query_center.y.clamp(aabb_min.y, aabb_max.y),
             );
-            (query_center - closest).length() <= query_radius
+            within(query_center, closest, query_radius as f64)
         }
     }
 }
@@ -104,4 +117,61 @@ fn aabb_hits_collider(
     let overlap_x = query_min.x <= col_max.x && query_max.x >= col_min.x;
     let overlap_y = query_min.y <= col_max.y && query_max.y >= col_min.y;
     overlap_x && overlap_y
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Huge but finite colliders pass validation (they go on the oversized list), so the
+    /// narrow-phase must not overflow on them: `Vec2::length()` squares in f32, and
+    /// `(1e20)^2 = 1e40` is past `f32::MAX` (~3.4e38) — infinity, so a radius-1e30 circle
+    /// "missed" a query sitting well inside it.
+    #[test]
+    fn narrow_phase_does_not_overflow_on_huge_finite_colliders() {
+        let far = Vec2::new(1e20, 0.0);
+        let huge_circle = Collider::Circle { radius: 1e30 };
+        let huge_box = Collider::Aabb {
+            half_extents: Vec2::splat(1e30),
+        };
+        assert!(circle_hits_collider(far, 1.0, Vec2::ZERO, huge_circle));
+        // Box: the query centre is inside, so the closest point is itself (distance 0) — but a
+        // query just OUTSIDE a huge box must also be measured without overflow.
+        assert!(circle_hits_collider(far, 1.0, Vec2::ZERO, huge_box));
+        let edge = Vec2::new(1e30 + 1e24, 1e30 + 1e24); // ~1.4e24 from the corner
+        assert!(circle_hits_collider(edge, 2e24, Vec2::ZERO, huge_box));
+        assert!(!circle_hits_collider(edge, 1e24, Vec2::ZERO, huge_box));
+        // Two points 2e38 apart (difference near f32::MAX) — no hit, and no inf/NaN confusion.
+        let a = Vec2::new(1e38, 1e38);
+        let b = Vec2::new(-1e38, -1e38);
+        assert!(!circle_hits_collider(
+            a,
+            1.0,
+            b,
+            Collider::Circle { radius: 1.0 }
+        ));
+        assert!(circle_hits_collider(
+            a,
+            3e38,
+            b,
+            Collider::Circle { radius: 3e38 }
+        ));
+    }
+
+    /// The same scenario end to end through `SpatialGrid`, exactly as reported.
+    #[test]
+    fn huge_circle_is_found_by_a_far_small_query() {
+        use crate::components::Transform;
+        use crate::ecs::World;
+        let mut world = World::new();
+        let e = world.spawn();
+        world.add_component(e, Transform::default());
+        world.add_component(e, Collider::Circle { radius: 1e30 });
+        let mut grid = SpatialGrid::new(128.0);
+        grid.rebuild(&world);
+        assert_eq!(
+            grid.query_radius(Vec2::new(1e20, 0.0), 1.0, CollisionLayer::ALL),
+            vec![e]
+        );
+    }
 }

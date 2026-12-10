@@ -4,6 +4,34 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.162.0
+
+### Physics and collision: resets, child zones, bounded grids, entity-level events
+
+Fixes the three fix-now rows and four backlog rows of the 2026-12-08 physics/collision review
+(group 5 in `docs/NEXT_WORK.md`); a fifth backlog row did not reproduce.
+
+- **Contact events survive a scene reset.** An App-level `PhysicsSystem` kept last scene's contact
+  sets, so right after a restart a touching pair got no `Started`/`Entered` and old pairs emitted
+  `Stopped`/`Exited` for despawned entities. It now forgets them when the `PhysicsWorld` changes.
+- **Events are per entity pair, not per collider pair.** Contacts with tile colliders and with a
+  body's extra colliders were dropped; now they report — tiles as the tilemap entity — and a body
+  straddling two tiles gets exactly one `Started`, with no `Stopped` until it leaves the last one.
+  ⚠️ The two entities in an event are now ordered by entity id (was collider-handle order).
+- **`TriggerZone` follows its parent** — it reads `GlobalTransform` (falling back to
+  `Transform`), like `CollisionGrid` already did.
+- **Despawning a zone emits `Exited`** for each entity inside it. A scene reset clears the zone
+  cache silently instead.
+- **`SpatialGrid` cannot hang.** A cell size of 0, negative, NaN or infinite falls back to 128 with
+  a warning; a collider spanning more than 1,024 cells goes on a separate list every query checks;
+  a malformed collider (non-finite or negative size or centre) is skipped with a one-time warning —
+  new `Collider::is_well_formed`. Narrow-phase distances are compared in `f64`, so a huge finite
+  collider is still found.
+- **Tile colliders follow a moved tilemap** — changing `origin`, `tile_size` or `pixels_per_unit`
+  rebuilds them in the new place.
+- Not a bug: a one-way platform catches a large single-frame fall (rapier sweeps the whole move).
+  A guard test with an unobstructed control case pins it.
+
 ## 0.161.1
 
 ### Input: stick edges, side buttons, touch and jump fixes

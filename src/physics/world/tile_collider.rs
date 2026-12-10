@@ -27,6 +27,9 @@ use super::{BodyHandle, ColliderHandle, PhysicsWorld, TileCollider};
 pub struct TileColliderIndex {
     // (row, col) -> (BodyHandle, ColliderHandle)
     cells: HashMap<(usize, usize), (BodyHandle, ColliderHandle)>,
+    /// `(origin, tile_size, pixels_per_unit)` the tracked colliders were placed with. A sync
+    /// against different geometry rebuilds every cell — occupancy alone cannot see a move.
+    geometry: Option<(Vec2, f32, f32)>,
 }
 
 impl TileColliderIndex {
@@ -136,6 +139,9 @@ impl PhysicsWorld {
     /// 4. *Unchanged cells* (present in both index and desired set) are left
     ///    untouched.
     ///
+    /// If the tilemap's `origin` or `tile_size` (or `pixels_per_unit`) differs from the last
+    /// sync, every tracked collider is removed and rebuilt at the new place first.
+    ///
     /// **Limitation (v1):** an existing cell whose `TileCollider` kind
     /// (groups / `one_way`) changes is NOT re-evaluated — only its *presence*
     /// is diffed.  To change a cell's kind, clear it (tile id → 0) and sync,
@@ -149,6 +155,19 @@ impl PhysicsWorld {
     ) {
         let ppu = pixels_per_unit.max(f32::MIN_POSITIVE);
         let half = (tilemap.tile_size * 0.5) / ppu;
+
+        // 0. Geometry changed (tilemap moved, tile size or ppu changed): every tracked
+        //    collider sits at the old place, so drop them all and let step 3 rebuild.
+        let geometry = (tilemap.origin, tilemap.tile_size, ppu);
+        if index.geometry != Some(geometry) {
+            for (_, (body_handle, collider_handle)) in index.cells.drain() {
+                self.remove_body(&PhysicsBody {
+                    rigid_body_handle: body_handle,
+                    collider_handle,
+                });
+            }
+            index.geometry = Some(geometry);
+        }
 
         // 1. Compute desired set.
         let mut desired: HashMap<(usize, usize), TileCollider> = HashMap::new();
@@ -302,6 +321,14 @@ impl TilemapColliders {
             |id| self.solid.collider_for(id),
             &mut self.index,
         );
+    }
+
+    /// Every collider this component currently owns — `PhysicsSystem` maps them to the
+    /// tilemap entity so contacts with tiles produce events.
+    pub(crate) fn collider_handles(
+        &self,
+    ) -> impl Iterator<Item = rapier2d::prelude::ColliderHandle> + '_ {
+        self.index.cells.values().map(|(_, c)| c.0)
     }
 
     /// Number of tile colliders currently tracked.
@@ -652,6 +679,48 @@ mod tests {
             tc.collider_count(),
             9,
             "resync after drain must rebuild 9 colliders"
+        );
+    }
+
+    // ── Group 5: geometry change ──────────────────────────────────────────────
+
+    /// Moving a tilemap (`origin`) or rescaling it (`tile_size`) must move its colliders —
+    /// the sync used to diff occupancy only and left every collider at the old place.
+    #[test]
+    fn sync_follows_a_changed_origin_and_tile_size() {
+        let mut tilemap = solid_3x3();
+        const PPU: f32 = 32.0;
+        let mut world = make_world();
+        let mut index = TileColliderIndex::new();
+        world.sync_static_from_tilemap(&tilemap, PPU, solid_kind, &mut index);
+
+        let centre_of = |world: &PhysicsWorld, index: &TileColliderIndex| {
+            let (_, c) = index.cells[&(0, 0)];
+            let t = world.collider_set.get(c.0).unwrap().translation();
+            glam::Vec2::new(t.x, t.y)
+        };
+        assert!((centre_of(&world, &index) - glam::Vec2::new(0.5, 0.5)).length() < 1e-4);
+
+        tilemap.origin = glam::Vec2::new(320.0, 64.0);
+        world.sync_static_from_tilemap(&tilemap, PPU, solid_kind, &mut index);
+        let c = centre_of(&world, &index);
+        assert!(
+            (c - glam::Vec2::new(10.5, 2.5)).length() < 1e-4,
+            "collider must follow the moved origin, got {c}"
+        );
+
+        tilemap.tile_size = 64.0;
+        world.sync_static_from_tilemap(&tilemap, PPU, solid_kind, &mut index);
+        let c = centre_of(&world, &index);
+        assert!(
+            (c - glam::Vec2::new(11.0, 3.0)).length() < 1e-4,
+            "collider must follow the new tile size, got {c}"
+        );
+        assert_eq!(index.len(), 9);
+        assert_eq!(
+            world.collider_set.len(),
+            9,
+            "old colliders must be removed, not leaked"
         );
     }
 }

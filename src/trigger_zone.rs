@@ -159,10 +159,21 @@ pub enum ZoneEvent {
 pub struct TriggerZoneSystem {
     warned_no_grid: bool,
     warned_no_bus: bool,
+    /// Each live zone's occupants as of the last run. A zone that vanished since (despawned,
+    /// or its `TriggerZone` removed) is found here and exits everyone it held — its own
+    /// `occupants` field went with it, so nothing else remembers who was inside.
+    last_occupants: std::collections::HashMap<Entity, Vec<Entity>>,
+    /// [`World::instance_id`] the cache above belongs to. A scene reload builds a new `World`
+    /// that reuses entity ids, so a cache from another world is dropped without events.
+    world_id: Option<u64>,
 }
 
 impl System for TriggerZoneSystem {
     fn run(&mut self, world: &mut World, _dt: f32) {
+        if self.world_id != Some(world.instance_id()) {
+            self.world_id = Some(world.instance_id());
+            self.last_occupants.clear();
+        }
         let Some(grid) = world.resource::<SpatialGrid>() else {
             if !self.warned_no_grid {
                 log::warn!(
@@ -179,7 +190,14 @@ impl System for TriggerZoneSystem {
         let mut updates: Vec<(Entity, Vec<Entity>)> = Vec::new();
         let mut pending: Vec<ZoneEvent> = Vec::new();
         for (zone_e, transform, zone) in world.query2::<Transform, TriggerZone>() {
-            let center = transform.position;
+            // A parented zone's world position is its `GlobalTransform`; `Transform.position`
+            // is only the parent-relative offset. Same policy as `SpatialGrid::rebuild`, which
+            // indexes the targets — reading the local offset left a child "aggro" zone near
+            // the origin while its parent walked away.
+            let center = world
+                .get::<crate::hierarchy::GlobalTransform>(zone_e)
+                .map(|gt| gt.position)
+                .unwrap_or(transform.position);
             let mut current = match zone.shape {
                 TriggerShape::Circle { radius } => grid.query_radius(center, radius, zone.mask),
                 TriggerShape::Rect { half_extents } => {
@@ -212,9 +230,31 @@ impl System for TriggerZoneSystem {
             updates.push((zone_e, current));
         }
 
+        // Zones gone since last run: exit their occupants once, then forget them.
+        self.last_occupants.retain(|zone_e, occupants| {
+            if world.get::<TriggerZone>(*zone_e).is_some()
+                && world.get::<Transform>(*zone_e).is_some()
+            {
+                return true;
+            }
+            pending.extend(occupants.iter().map(|&other| ZoneEvent::Exited {
+                zone: *zone_e,
+                other,
+            }));
+            false
+        });
+
         // Phase 2 (&mut World): store this frame's occupants for next frame's diff. (The `grid`
         // borrow above has ended — its last use was inside the phase-1 loop.)
         for (zone_e, current) in updates {
+            if current.is_empty() {
+                self.last_occupants.remove(&zone_e);
+            } else {
+                // Reuse the cached Vec's capacity — no per-frame clone.
+                let cached = self.last_occupants.entry(zone_e).or_default();
+                cached.clear();
+                cached.extend_from_slice(&current);
+            }
             if let Some(zone) = world.get_mut::<TriggerZone>(zone_e) {
                 zone.occupants = current;
             }
@@ -735,5 +775,140 @@ mod tests {
         assert_eq!(reg.get("level1").unwrap().len(), 3);
         assert!(reg.get("missing").is_none());
         assert_eq!(reg.names(), vec!["level1".to_string()]);
+    }
+
+    // ── Group 5 ──────────────────────────────────────────────────────────────
+
+    /// A zone parented to a moving entity is centred on its `GlobalTransform`, like the
+    /// colliders `CollisionGrid` indexes — not on its parent-relative `Transform` offset.
+    #[test]
+    fn child_zone_follows_its_global_transform() {
+        let mut world = World::new();
+        world.insert_resource(Events::<ZoneEvent>::default());
+        let zone = world.spawn();
+        world.add_component(zone, Transform::default()); // local offset (0, 0)
+        world.add_component(
+            zone,
+            crate::hierarchy::GlobalTransform::from_transform(&Transform {
+                position: Vec2::new(500.0, 500.0),
+                ..Default::default()
+            }),
+        );
+        world.add_component(zone, TriggerZone::circle(50.0));
+        let beside = spawn_actor(&mut world, Vec2::new(510.0, 500.0), None);
+        let at_origin = spawn_actor(&mut world, Vec2::new(0.0, 0.0), None);
+
+        CollisionGridSystem::new(128.0).run(&mut world, 0.016);
+        TriggerZoneSystem::default().run(&mut world, 0.016);
+
+        let evs = events(&world);
+        assert!(
+            evs.contains(&ZoneEvent::Entered {
+                zone,
+                other: beside
+            }),
+            "target beside the zone's world position must enter; events: {evs:?}"
+        );
+        assert!(
+            !evs.contains(&ZoneEvent::Entered {
+                zone,
+                other: at_origin
+            }),
+            "the zone must not sit at its local offset; events: {evs:?}"
+        );
+    }
+
+    /// Despawning a zone ends every "while inside" effect: each occupant gets `Exited`.
+    #[test]
+    fn despawned_zone_emits_exited_for_its_occupants() {
+        let mut world = World::new();
+        world.insert_resource(Events::<ZoneEvent>::default());
+        let zone = world.spawn();
+        world.add_component(zone, Transform::default());
+        world.add_component(zone, TriggerZone::circle(50.0));
+        let actor = spawn_actor(&mut world, Vec2::new(10.0, 0.0), None);
+
+        let mut grid_sys = CollisionGridSystem::new(128.0);
+        let mut zone_sys = TriggerZoneSystem::default();
+        grid_sys.run(&mut world, 0.016);
+        zone_sys.run(&mut world, 0.016);
+        assert_eq!(
+            events(&world),
+            vec![ZoneEvent::Entered { zone, other: actor }]
+        );
+        flush(&mut world);
+
+        world.despawn(zone);
+        grid_sys.run(&mut world, 0.016);
+        zone_sys.run(&mut world, 0.016);
+        assert_eq!(
+            events(&world),
+            vec![ZoneEvent::Exited { zone, other: actor }],
+            "despawning a zone must exit its occupants"
+        );
+        flush(&mut world);
+
+        // Once only.
+        grid_sys.run(&mut world, 0.016);
+        zone_sys.run(&mut world, 0.016);
+        assert!(events(&world).is_empty());
+    }
+
+    /// An App-level `TriggerZoneSystem` survives `reload_scene`, which builds a fresh `World`
+    /// that reuses entity ids from 0. Last scene's cached occupants must be dropped silently —
+    /// not "exited" under ids that now name unrelated live entities.
+    #[test]
+    fn scene_reset_drops_cached_occupants_without_events() {
+        let mut zone_sys = TriggerZoneSystem::default();
+        let mut world = World::new();
+        world.insert_resource(Events::<ZoneEvent>::default());
+        let zone = world.spawn();
+        world.add_component(zone, Transform::default());
+        world.add_component(zone, TriggerZone::circle(50.0));
+        spawn_actor(&mut world, Vec2::new(10.0, 0.0), None);
+        CollisionGridSystem::new(128.0).run(&mut world, 0.016);
+        zone_sys.run(&mut world, 0.016);
+        assert_eq!(events(&world).len(), 1, "Entered in the first scene");
+
+        // "reload_scene": fresh World, same ids, but id 0 is no longer a zone.
+        let mut world = World::new();
+        world.insert_resource(Events::<ZoneEvent>::default());
+        let not_a_zone = world.spawn();
+        world.add_component(not_a_zone, Transform::default());
+        spawn_actor(&mut world, Vec2::new(10.0, 0.0), None);
+        CollisionGridSystem::new(128.0).run(&mut world, 0.016);
+        zone_sys.run(&mut world, 0.016);
+        assert!(
+            events(&world).is_empty(),
+            "no stale Exited may name the new scene's entities: {:?}",
+            events(&world)
+        );
+    }
+
+    /// The per-zone occupant cache reuses its `Vec` when membership is unchanged, instead of
+    /// cloning a fresh one every frame (per-frame allocation rule).
+    #[test]
+    fn occupant_cache_reuses_its_buffer() {
+        let mut world = World::new();
+        world.insert_resource(Events::<ZoneEvent>::default());
+        let zone = world.spawn();
+        world.add_component(zone, Transform::default());
+        world.add_component(zone, TriggerZone::circle(50.0));
+        spawn_actor(&mut world, Vec2::new(10.0, 0.0), None);
+        let mut grid_sys = CollisionGridSystem::new(128.0);
+        let mut zone_sys = TriggerZoneSystem::default();
+        grid_sys.run(&mut world, 0.016);
+        zone_sys.run(&mut world, 0.016);
+        let ptr = zone_sys.last_occupants[&zone].as_ptr();
+        for _ in 0..3 {
+            flush(&mut world);
+            grid_sys.run(&mut world, 0.016);
+            zone_sys.run(&mut world, 0.016);
+            assert_eq!(
+                zone_sys.last_occupants[&zone].as_ptr(),
+                ptr,
+                "the cached occupant Vec must be reused, not re-cloned"
+            );
+        }
     }
 }

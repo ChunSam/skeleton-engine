@@ -157,9 +157,18 @@ pub struct World {
     /// their destination. On the common path that archetype already exists, so the `Vec` was
     /// allocated only to be dropped one line later.
     sig_scratch: Vec<TypeId>,
+    /// Process-unique id of this `World`. `App::reload_scene` swaps in a fresh `World` that
+    /// reuses entity ids from 0, while App-level systems survive; a system caching entity ids
+    /// compares this to tell the new world from the old one.
+    instance_id: u64,
 }
 
 impl World {
+    /// Process-unique id of this world instance (see the field).
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
     pub fn new() -> Self {
         let empty_arch = Archetype::new(vec![]);
         let mut archetype_index = HashMap::new();
@@ -180,6 +189,10 @@ impl World {
             clone_registry: HashMap::new(),
             move_scratch: Vec::new(),
             sig_scratch: Vec::new(),
+            instance_id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         }
     }
 

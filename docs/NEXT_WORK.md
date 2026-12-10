@@ -236,7 +236,8 @@ leftovers 3/9 — **51 fix-now, 80 backlog, all read-derived.** The read phase i
 which also closes group 2's `hierarchy::attach` cycle row (the two overlapped). **Group 2's other
 15 closed in v0.160.1**, which also closes group 4's egui key-release row (the other overlap).
 **Group 3's 6 fix-now rows and 4 of its 6 backlog rows closed in v0.161.0; group 4's other 4
-fix-now rows and 6 of its 10 backlog rows in v0.161.1.**
+fix-now rows and 6 of its 10 backlog rows in v0.161.1; group 5's 3 fix-now rows and 4 of
+its 10 backlog rows in v0.162.0 (a fifth did not reproduce).**
 
 **The 2026-09-11 audio review closed in v0.159.5, all 9 rows**, including the measured crossfade
 fix; the later channel-transition analysis finding is fixed too. The editor continuation
@@ -497,7 +498,7 @@ settled by a unit test of the extracted rule, not by eyes.
 | ~~**`KeyPress` on a key held by `KeyDown` releases it next frame**, breaking "hold to walk, tap the same key".~~ **DONE v0.161.1** — a tap on a held key/button changes nothing. Test `a_tap_on_a_held_key_does_not_end_the_hold` | `src/input_script.rs:246-249` | Unit test |
 | **(UNMEASURED)** macOS builds a `HashSet` + `HashMap` per pad per event-loop wake. | `src/input/gamepad_macos.rs:64, 130` | Allocation-counting test, macOS only |
 
-### Open — the 2026-12-08 physics/collision review (group 5)
+### Fix-now closed in v0.162.0 — the 2026-12-08 physics/collision review (group 5)
 
 Group 5 of the same plan: **18 files / 5,312 lines** (`src/physics/**`, `src/collision/*`,
 `trigger_zone.rs`, `zone_effect.rs`), read in full with inline tests by the same read-only Claude
@@ -509,25 +510,32 @@ second session — marked *(re-read)*. `zone_effect` has no game use, so its row
 by unit test. Found sound: `CollisionGroups` mutual filtering, one-way-platform cleanup on despawn,
 `Stopped` for a despawned contact, and RON parsing returning `Err` without panicking.
 
-**Fix now — wrong behaviour (3)**
+**Fix now — wrong behaviour (3) — all closed in v0.162.0**, plus four of the ten backlog rows; a
+fifth (one-way platforms) did not reproduce. Each fix has a unit test seen to fail with the fix
+reverted. Four Codex passes widened the work: events became per *entity* pair (a body on two tiles
+got two `Started`), the zone cache is dropped on a scene reset, malformed or inverted collider
+bounds are skipped (they hung or panicked the narrow phase), narrow-phase distances are compared in
+`f64`, and the hang tests run in a child process the deadline can kill. ⚠️ Behaviour change: the two
+entities in a `CollisionEvent`/`TriggerEvent` are ordered by entity id; nothing in the repo reads
+the order.
 
 | Item | Where | What settles it |
 |---|---|---|
-| *(re-read)* **`PhysicsSystem` keeps last frame's contact sets across a scene reset.** `PhysicsWorld` is scene state and is dropped, but an App-level `PhysicsSystem` (as `platformer_game` registers it, `:1200`) keeps `active_contacts`, `active_intersections` and `prev_col_map`. The new world reuses rapier handles from 0, so on restart a pair that was touching before gets no `Started`/`Entered`, and old pairs emit `Stopped`/`Exited` for despawned entities — a checkpoint or hazard sensor is dead right after a restart. | `src/physics/system.rs:54-62, 190-197, 237-244` | Unit test: run once, swap in a fresh `PhysicsWorld` with the same layout, run again — `Started` must fire |
-| *(re-read)* **`TriggerZone` reads its centre from local `Transform.position`.** `CollisionGrid` was fixed for exactly this (`grid.rs:128-136`) and uses `GlobalTransform`; zones were not. A child "aggro" zone stays near the origin instead of following its parent. | `src/trigger_zone.rs:182` | Unit test: child zone with `GlobalTransform` (500, 500) fires `Entered` for a target beside it |
-| *(re-read)* **`CollisionGrid` does not validate cell size or collider size.** Cell 0 or a radius of `1e30`/inf turns `floor() as i32` into `i32::MIN/MAX`, and the `col_min..=col_max` loops run ~2³²×2³² times; `candidates_in_aabb` the same. `CollisionGridSystem::new(0.0)` or a RON zone with `Circle(radius: 1e30)` hangs the game while memory grows. | `src/collision/grid.rs:145-154, 176-205`, `CollisionGridSystem::new` `:231` | Unit test. Hang-shaped — bound the repro outside the repo first (gotcha 1) |
+| ~~*(re-read)* **`PhysicsSystem` keeps last frame's contact sets across a scene reset.** `PhysicsWorld` is scene state and is dropped, but an App-level `PhysicsSystem` (as `platformer_game` registers it, `:1200`) keeps `active_contacts`, `active_intersections` and `prev_col_map`. The new world reuses rapier handles from 0, so on restart a pair that was touching before gets no `Started`/`Entered`, and old pairs emit `Stopped`/`Exited` for despawned entities — a checkpoint or hazard sensor is dead right after a restart.~~ **DONE v0.162.0** — a `PhysicsWorld::instance_id` change clears the sets. Tests `fresh_physics_world_after_reset_emits_started_again`, `…_entered_again` | `src/physics/system.rs:54-62, 190-197, 237-244` | Unit test: run once, swap in a fresh `PhysicsWorld` with the same layout, run again — `Started` must fire |
+| ~~*(re-read)* **`TriggerZone` reads its centre from local `Transform.position`.** `CollisionGrid` was fixed for exactly this (`grid.rs:128-136`) and uses `GlobalTransform`; zones were not. A child "aggro" zone stays near the origin instead of following its parent.~~ **DONE v0.162.0** — `GlobalTransform`, falling back to `Transform`. Test `child_zone_follows_its_global_transform` | `src/trigger_zone.rs:182` | Unit test: child zone with `GlobalTransform` (500, 500) fires `Entered` for a target beside it |
+| ~~*(re-read)* **`CollisionGrid` does not validate cell size or collider size.** Cell 0 or a radius of `1e30`/inf turns `floor() as i32` into `i32::MIN/MAX`, and the `col_min..=col_max` loops run ~2³²×2³² times; `candidates_in_aabb` the same. `CollisionGridSystem::new(0.0)` or a RON zone with `Circle(radius: 1e30)` hangs the game while memory grows.~~ **DONE v0.162.0** — bad cell size → 128; colliders over 1,024 cells on an `oversized` list; malformed colliders skipped (`Collider::is_well_formed`). Tests `degenerate_cell_size_does_not_hang`, `huge_collider_does_not_hang_and_is_still_found`, `huge_query_does_not_hang`, `inverted_bounds_do_not_hang`, `malformed_colliders_are_skipped_and_queries_do_not_panic` | `src/collision/grid.rs:145-154, 176-205`, `CollisionGridSystem::new` `:231` | Unit test. Hang-shaped — bound the repro outside the repo first (gotcha 1) |
 
-**Backlog (10)**
+**Backlog (10) — four closed in v0.162.0, one not a bug; open: fixed step/CCD, a tile painted inside a character, seam snagging, three unmeasured costs**
 
 | Item | Where | What settles it |
 |---|---|---|
 | **Physics steps the variable frame dt (≤ 0.1 s) in one go, and no body factory enables CCD.** One 0.1 s hitch moves a 30 u/s bullet 3 u — through a 0.5 u wall — and results depend on frame rate. | `src/physics/system.rs:161`, `world.rs:334-351`, `body_factory.rs` | Unit test: one dt=0.1 vs six dt=1/60 against a thin floor |
-| **`col_map` holds only `PhysicsBody.collider_handle`**, so contacts with tile colliders or extra colliders on a body are dropped — no `Started` on landing on tiles. | `src/physics/system.rs:164-169` | Unit test: body on a tile collider |
-| **One-way platforms test only the pre-move foot height**; a large single-frame fall (0.1 s hitch) passes through. | `src/physics/world/character_movement.rs:53, 63-69` | Unit test with one large `desired.y` |
+| ~~**`col_map` holds only `PhysicsBody.collider_handle`**, so contacts with tile colliders or extra colliders on a body are dropped — no `Started` on landing on tiles.~~ **DONE v0.162.0** — extra and tile colliders mapped; events per entity pair. Tests `landing_on_tile_colliders_emits_started_with_the_tilemap_entity`, `extra_collider_on_a_body_reports_as_that_entity`, `body_straddling_two_tiles_gets_exactly_one_started`, `stale_physics_body_does_not_hide_tile_contacts` | `src/physics/system.rs:164-169` | Unit test: body on a tile collider |
+| ~~**One-way platforms test only the pre-move foot height**; a large single-frame fall (0.1 s hitch) passes through.~~ **NOT A BUG (v0.162.0)** — rapier sweeps the whole move, so the pre-move foot height is the right test; 5 u and 50 u falls onto a 0.1 u platform are caught. Guard test `one_way_platform_catches_a_large_single_frame_fall` | `src/physics/world/character_movement.rs:53, 63-69` | Unit test with one large `desired.y` |
 | **(UNCHECKED)** Painting a tile at runtime creates a fixed collider inside a standing character; whether rapier's controller escapes is unverified. | `src/physics/world/tile_collider.rs:55-70, 188-192` | Eyes in the editor, then a unit test |
 | **(HYPOTHESIS)** Per-tile box colliders may snag a character at seams (ghost collisions). | `tile_collider.rs:64-66` | Unit test: horizontal run over a tile row, per-frame x advance equals desired |
-| **Tile collider sync compares occupancy only**; changing the tilemap's `origin` or `tile_size` leaves colliders at the old place (undocumented, unlike the kind-change limit). | `tile_collider.rs:143-193` | Unit test |
-| **Despawning a zone emits no `Exited`** for the targets inside it, so "while inside" effects never end. | `src/trigger_zone.rs:181-213` | Unit test |
+| ~~**Tile collider sync compares occupancy only**; changing the tilemap's `origin` or `tile_size` leaves colliders at the old place (undocumented, unlike the kind-change limit).~~ **DONE v0.162.0** — a changed `origin`/`tile_size`/`pixels_per_unit` rebuilds. Test `sync_follows_a_changed_origin_and_tile_size` | `tile_collider.rs:143-193` | Unit test |
+| ~~**Despawning a zone emits no `Exited`** for the targets inside it, so "while inside" effects never end.~~ **DONE v0.162.0** — occupants of a vanished zone get one `Exited`. Test `despawned_zone_emits_exited_for_its_occupants` | `src/trigger_zone.rs:181-213` | Unit test |
 | **(UNMEASURED)** `zone_effect` clones the whole effect table on every frame with events — and `Stayed` fires every frame while anyone is inside, which the earlier idle-frame skip does not cover. | `src/zone_effect.rs:206-208` | Allocation-counting test |
 | **(UNMEASURED)** Trigger zones build several `Vec`s per zone per frame, single-cell queries clone the cell list, and `contains` makes membership O(n²) per zone. | `src/trigger_zone.rs:179-212`, `src/collision/grid.rs:184-188` | `tests/per_frame_alloc.rs`-style test |
 | **(UNMEASURED)** Erasing tiles rebuilds the whole `query_pipeline` per erased cell — a large erase costs cells × colliders. | `tile_collider.rs:170-177`, `body_factory.rs:284` | Timing test |
