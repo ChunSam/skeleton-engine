@@ -262,6 +262,10 @@ pub struct PhysicsWorld {
     /// Set of colliders marked as one-way platforms (block from above only).
     /// `move_character` dynamically ignores collisions with these based on movement direction.
     pub(crate) one_way_colliders: std::collections::HashSet<RapierColliderHandle>,
+    /// Process-unique id of this world. `PhysicsSystem` outlives a scene reset while the
+    /// world does not, and a fresh world reuses rapier handles from 0 — the id is how the
+    /// system tells a new world from the old one and drops its remembered contact sets.
+    instance_id: u64,
 }
 
 impl PhysicsWorld {
@@ -280,7 +284,16 @@ impl PhysicsWorld {
             ccd_solver: CCDSolver::new(),
             query_pipeline: QueryPipeline::new(),
             one_way_colliders: std::collections::HashSet::new(),
+            instance_id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         }
+    }
+
+    /// Process-unique id of this world instance (see the field).
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     /// Sets the number of constraint-solver iterations per step (rapier default: **4**).
