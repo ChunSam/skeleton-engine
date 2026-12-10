@@ -56,7 +56,9 @@ pub struct TouchState {
     /// Updated only when exactly two fingers are active.
     pinch_delta: f32,
 
-    prev_pinch_dist: f32,
+    /// The two fingers' distance at the last pinch measurement; `None` when there is no pair.
+    /// (Zero used to double as "no pair", so fingers that touched lost the next move.)
+    prev_pinch_dist: Option<f32>,
 
     /// Swipe vector for this frame (set when a touch ends after travelling at
     /// least `swipe_threshold` physical pixels from its start position).
@@ -66,6 +68,9 @@ pub struct TouchState {
     /// swipe. Defaults to `50.0`. Adjust if swipes feel too sensitive or
     /// require too long a gesture.
     pub swipe_threshold: f32,
+
+    /// The finger currently driving the emulated left mouse button (see `drives_mouse`).
+    mouse_finger: Option<u64>,
 }
 
 impl Default for TouchState {
@@ -76,9 +81,10 @@ impl Default for TouchState {
             moved: Vec::new(),
             ended: Vec::new(),
             pinch_delta: 0.0,
-            prev_pinch_dist: 0.0,
+            prev_pinch_dist: None,
             swipe: None,
             swipe_threshold: 50.0,
+            mouse_finger: None,
         }
     }
 }
@@ -95,6 +101,8 @@ impl TouchState {
             },
         );
         self.began.push((id, pos));
+        // Seed the pinch distance the moment a second finger lands, so its first move counts.
+        self.prev_pinch_dist = self.pair_distance();
     }
 
     pub(crate) fn on_touch_moved(&mut self, id: u64, pos: Vec2) {
@@ -120,6 +128,9 @@ impl TouchState {
     }
 
     pub(crate) fn on_touch_ended(&mut self, id: u64, pos: Vec2) {
+        if self.mouse_finger == Some(id) {
+            self.mouse_finger = None;
+        }
         if let Some(point) = self.active.remove(&id) {
             let travel = pos - point.start_position;
             if travel.length() >= self.swipe_threshold {
@@ -127,9 +138,57 @@ impl TouchState {
             }
         }
         self.ended.push((id, pos));
-        // Reset pinch distance (finger count decreased).
-        self.prev_pinch_dist = 0.0;
-        self.pinch_delta = 0.0;
+        // The pair is broken: stop measuring. The delta already accumulated this frame is kept —
+        // it happened.
+        self.prev_pinch_dist = self.pair_distance();
+    }
+
+    /// A touch the OS took away (a system gesture, an incoming call). It ends like any touch —
+    /// so code tracking ids sees it go — but it is **not** a swipe: the player did not finish a
+    /// gesture, the system interrupted one.
+    pub(crate) fn on_touch_cancelled(&mut self, id: u64, pos: Vec2) {
+        self.active.remove(&id);
+        self.ended.push((id, pos));
+        self.prev_pinch_dist = self.pair_distance();
+        if self.mouse_finger == Some(id) {
+            self.mouse_finger = None;
+        }
+    }
+
+    /// Ends every active touch as cancelled — on focus loss, when no `Ended` will arrive for
+    /// them. Without this a finger down at that moment stayed active forever.
+    pub(crate) fn cancel_all(&mut self) {
+        for (id, point) in self.active.drain() {
+            self.ended.push((id, point.position));
+        }
+        self.prev_pinch_dist = None;
+        self.mouse_finger = None;
+    }
+
+    /// Whether the touch `id` in `phase` should drive the emulated left mouse button.
+    ///
+    /// Only one finger drives it: the first one down, until it lifts. Every finger used to, so a
+    /// second finger moved the cursor and lifting the first released the button while the second
+    /// was still down.
+    pub(crate) fn drives_mouse(&mut self, id: u64, phase: winit::event::TouchPhase) -> bool {
+        use winit::event::TouchPhase;
+        match phase {
+            TouchPhase::Started => {
+                if self.mouse_finger.is_none() {
+                    self.mouse_finger = Some(id);
+                }
+                self.mouse_finger == Some(id)
+            }
+            TouchPhase::Moved => self.mouse_finger == Some(id),
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if self.mouse_finger == Some(id) {
+                    self.mouse_finger = None;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
     }
 
     /// Called at the end of every frame to clear per-frame buffers.
@@ -158,8 +217,9 @@ impl TouchState {
         &self.ended
     }
 
-    /// Pinch-zoom delta (positive = fingers spreading, negative = pinching).
-    /// Updated only when exactly two fingers are active.
+    /// Pinch-zoom delta this frame (positive = fingers spreading, negative = pinching): the
+    /// total change in the two fingers' distance, summed over every move this frame. Measured
+    /// only while exactly two fingers are active.
     pub fn pinch_delta(&self) -> f32 {
         self.pinch_delta
     }
@@ -195,18 +255,23 @@ impl TouchState {
 
     // ── Internal pinch distance update ───────────────────────────────────────
 
-    fn update_pinch(&mut self) {
+    fn pair_distance(&self) -> Option<f32> {
         if self.active.len() != 2 {
-            self.prev_pinch_dist = 0.0;
-            return;
+            return None;
         }
         let mut iter = self.active.values();
-        let a = iter.next().unwrap().position;
-        let b = iter.next().unwrap().position;
-        let dist = a.distance(b);
+        let a = iter.next()?.position;
+        let b = iter.next()?.position;
+        Some(a.distance(b))
+    }
 
-        if self.prev_pinch_dist > 0.0 {
-            self.pinch_delta = dist - self.prev_pinch_dist;
+    /// Accumulates the change in the two fingers' distance. Each finger moves in its own event,
+    /// so a frame usually holds two or more; the delta used to be *assigned*, keeping only the
+    /// last, so pinch speed depended on the device's event rate.
+    fn update_pinch(&mut self) {
+        let dist = self.pair_distance();
+        if let (Some(dist), Some(prev)) = (dist, self.prev_pinch_dist) {
+            self.pinch_delta += dist - prev;
         }
         self.prev_pinch_dist = dist;
     }
@@ -215,6 +280,70 @@ impl TouchState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both fingers spread 10 px in one frame (one event each): the pinch is 20, not 10.
+    #[test]
+    fn pinch_delta_accumulates_every_move_in_a_frame() {
+        let mut ts = TouchState::default();
+        ts.on_touch_started(0, Vec2::new(100.0, 0.0));
+        ts.on_touch_started(1, Vec2::new(200.0, 0.0));
+        ts.flush();
+        ts.on_touch_moved(0, Vec2::new(90.0, 0.0));
+        ts.on_touch_moved(1, Vec2::new(210.0, 0.0));
+        assert_eq!(ts.pinch_delta(), 20.0);
+    }
+
+    /// Fingers that meet (distance 0) are still a pair: the next move counts from 0.
+    #[test]
+    fn pinch_through_zero_separation_keeps_every_move() {
+        let mut ts = TouchState::default();
+        ts.on_touch_started(0, Vec2::new(100.0, 0.0));
+        ts.on_touch_started(1, Vec2::new(200.0, 0.0));
+        ts.flush();
+        ts.on_touch_moved(1, Vec2::new(100.0, 0.0));
+        ts.on_touch_moved(1, Vec2::new(110.0, 0.0));
+        assert_eq!(ts.pinch_delta(), -90.0);
+    }
+
+    #[test]
+    fn a_cancelled_touch_ends_but_is_not_a_swipe() {
+        let mut ts = TouchState::default();
+        ts.on_touch_started(0, Vec2::ZERO);
+        ts.on_touch_moved(0, Vec2::new(300.0, 0.0));
+        ts.on_touch_cancelled(0, Vec2::new(300.0, 0.0));
+        assert_eq!(ts.touch_count(), 0);
+        assert_eq!(ts.ended().len(), 1);
+        assert_eq!(ts.swipe(), None, "a system cancel registered as a swipe");
+    }
+
+    #[test]
+    fn cancel_all_ends_every_active_touch() {
+        let mut ts = TouchState::default();
+        ts.on_touch_started(0, Vec2::ZERO);
+        ts.on_touch_started(1, Vec2::ONE);
+        ts.flush();
+        ts.cancel_all();
+        assert!(!ts.is_touching(), "a touch survived focus loss");
+        assert_eq!(ts.ended().len(), 2);
+        assert_eq!(ts.swipe(), None);
+    }
+
+    /// Only the first finger drives the emulated mouse; a second finger neither moves it nor
+    /// releases it.
+    #[test]
+    fn only_the_first_finger_drives_the_mouse() {
+        use winit::event::TouchPhase;
+        let mut ts = TouchState::default();
+        assert!(ts.drives_mouse(7, TouchPhase::Started));
+        assert!(!ts.drives_mouse(8, TouchPhase::Started));
+        assert!(!ts.drives_mouse(8, TouchPhase::Moved));
+        assert!(ts.drives_mouse(7, TouchPhase::Moved));
+        // The second finger lifts first: the button stays down.
+        assert!(!ts.drives_mouse(8, TouchPhase::Ended));
+        assert!(ts.drives_mouse(7, TouchPhase::Ended));
+        // A new first finger takes over.
+        assert!(ts.drives_mouse(9, TouchPhase::Started));
+    }
 
     #[test]
     fn touch_started_adds_active() {

@@ -41,22 +41,30 @@ struct Slot {
     just_pressed: HashSet<GamepadButton>,
     just_released: HashSet<GamepadButton>,
     axes: HashMap<GamepadAxis, f32>,
+    /// The axis values as the previous frame left them — snapshotted by [`flush`](Self::flush),
+    /// so an axis binding can report a threshold *crossing* instead of a level.
+    prev_axes: HashMap<GamepadAxis, f32>,
 }
 
 impl Slot {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn new() -> Self {
         Self {
             pressed: HashSet::new(),
             just_pressed: HashSet::new(),
             just_released: HashSet::new(),
             axes: HashMap::new(),
+            prev_axes: HashMap::new(),
         }
     }
 
     fn flush(&mut self) {
         self.just_pressed.clear();
         self.just_released.clear();
+        // Copy, not clone: the map keeps its capacity, so this allocates only while warming up.
+        self.prev_axes.clear();
+        self.prev_axes
+            .extend(self.axes.iter().map(|(&axis, &value)| (axis, value)));
     }
 
     /// Folds a **full held-button snapshot** into this slot, *accumulating* the `just_*` edges.
@@ -158,6 +166,14 @@ impl GamepadState {
             .unwrap_or(0.0)
     }
 
+    /// The value `axis` had at the end of the previous frame (`0.0` if unknown). Used by
+    /// [`InputMap`](crate::InputMap) to detect an axis binding crossing its threshold.
+    pub(crate) fn previous_axis(&self, pad: usize, axis: GamepadAxis) -> f32 {
+        self.slot(pad)
+            .and_then(|s| s.prev_axes.get(&axis).copied())
+            .unwrap_or(0.0)
+    }
+
     fn slot(&self, pad: usize) -> Option<&Slot> {
         self.slots.get(pad)?.as_ref()
     }
@@ -208,6 +224,19 @@ impl GamepadState {
             }
             _ => {}
         }
+    }
+
+    /// Disconnects every pad, after the gamepad backend has been switched off.
+    ///
+    /// Without this, a button or stick held at the moment gilrs panicked stays held for the rest
+    /// of the session: no release event can ever arrive once the backend is gone. Clearing the
+    /// slots also makes `is_connected` tell the truth — the pads are no longer being read. Every
+    /// slot is the backend's here: gilrs is never initialised on macOS, whose GameController
+    /// backend fills the slots instead, so the gilrs panic path cannot clear one of its pads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn disconnect_all(&mut self) {
+        self.slots = Default::default();
+        self.id_map.clear();
     }
 
     pub(crate) fn flush(&mut self) {
@@ -296,12 +325,7 @@ impl GamepadState {
     /// Test-only: connect `pad` (if needed) and mark `button` as just-pressed + held, as if a
     /// `ButtonPressed` event had arrived this frame. Lets non-`gilrs` tests drive gamepad input.
     pub(crate) fn test_press(&mut self, pad: usize, button: GamepadButton) {
-        let slot = self.slots[pad].get_or_insert_with(|| Slot {
-            pressed: HashSet::new(),
-            just_pressed: HashSet::new(),
-            just_released: HashSet::new(),
-            axes: HashMap::new(),
-        });
+        let slot = self.slots[pad].get_or_insert_with(Slot::new);
         slot.pressed.insert(button);
         slot.just_pressed.insert(button);
     }
@@ -309,12 +333,7 @@ impl GamepadState {
     /// Test-only: connect `pad` (if needed) and set `axis` to `value`, as if an `AxisChanged` event
     /// had arrived. Lets non-`gilrs` tests drive analog input (e.g. analog-stick UI navigation).
     pub(crate) fn test_axis(&mut self, pad: usize, axis: GamepadAxis, value: f32) {
-        let slot = self.slots[pad].get_or_insert_with(|| Slot {
-            pressed: HashSet::new(),
-            just_pressed: HashSet::new(),
-            just_released: HashSet::new(),
-            axes: HashMap::new(),
-        });
+        let slot = self.slots[pad].get_or_insert_with(Slot::new);
         slot.axes.insert(axis, value);
     }
 }
@@ -367,6 +386,20 @@ mod tests {
             slot.just_released.contains(&GamepadButton::South),
             "release edge dropped by a second snapshot taken before the frame read it"
         );
+    }
+
+    /// The gilrs panic path: a pad held at that moment must not stay held forever.
+    #[test]
+    fn disconnecting_all_pads_releases_what_they_held() {
+        let mut gs = GamepadState::default();
+        gs.test_press(1, GamepadButton::South);
+        gs.test_axis(1, GamepadAxis::LeftStickX, 0.9);
+
+        gs.disconnect_all();
+
+        assert!(!gs.any_connected());
+        assert!(!gs.is_pressed(1, GamepadButton::South));
+        assert_eq!(gs.axis(1, GamepadAxis::LeftStickX), 0.0);
     }
 
     #[test]

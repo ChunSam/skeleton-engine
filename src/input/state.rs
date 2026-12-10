@@ -22,15 +22,15 @@ pub struct InputState {
     /// so a headless or virtual-cursor caller that never sees window events behaves exactly as
     /// before.
     cursor_inside: bool,
-    mouse_pressed: [bool; 3],
-    mouse_just_pressed: [bool; 3],
-    mouse_just_released: [bool; 3],
+    mouse_pressed: [bool; MOUSE_BUTTONS],
+    mouse_just_pressed: [bool; MOUSE_BUTTONS],
+    mouse_just_released: [bool; MOUSE_BUTTONS],
     /// Cursor position at the exact *moment* each button was pressed/released.
     /// Click hit-tests should use this value rather than the current cursor (which
     /// is updated by move events), so that a press and a subsequent move in the
     /// same frame don't shift the hit-test to the wrong position.
-    mouse_press_cursor: [Vec2; 3],
-    mouse_release_cursor: [Vec2; 3],
+    mouse_press_cursor: [Vec2; MOUSE_BUTTONS],
+    mouse_release_cursor: [Vec2; MOUSE_BUTTONS],
     scroll: f32,
     text_input_chars: Vec<char>,
     ime_preedit: String,
@@ -44,11 +44,11 @@ impl Default for InputState {
             just_released: HashSet::new(),
             cursor: Vec2::ZERO,
             cursor_inside: true,
-            mouse_pressed: [false; 3],
-            mouse_just_pressed: [false; 3],
-            mouse_just_released: [false; 3],
-            mouse_press_cursor: [Vec2::ZERO; 3],
-            mouse_release_cursor: [Vec2::ZERO; 3],
+            mouse_pressed: [false; MOUSE_BUTTONS],
+            mouse_just_pressed: [false; MOUSE_BUTTONS],
+            mouse_just_released: [false; MOUSE_BUTTONS],
+            mouse_press_cursor: [Vec2::ZERO; MOUSE_BUTTONS],
+            mouse_release_cursor: [Vec2::ZERO; MOUSE_BUTTONS],
             scroll: 0.0,
             text_input_chars: Vec::new(),
             ime_preedit: String::new(),
@@ -196,8 +196,8 @@ impl InputState {
     pub(crate) fn release_all(&mut self) {
         self.pressed.clear();
         self.just_pressed.clear();
-        self.mouse_pressed = [false; 3];
-        self.mouse_just_pressed = [false; 3];
+        self.mouse_pressed = [false; MOUSE_BUTTONS];
+        self.mouse_just_pressed = [false; MOUSE_BUTTONS];
         // Intentionally do NOT populate just_released / mouse_just_released here.
     }
 
@@ -232,18 +232,28 @@ impl InputState {
     pub(crate) fn flush(&mut self) {
         self.just_pressed.clear();
         self.just_released.clear();
-        self.mouse_just_pressed = [false; 3];
-        self.mouse_just_released = [false; 3];
+        self.mouse_just_pressed = [false; MOUSE_BUTTONS];
+        self.mouse_just_released = [false; MOUSE_BUTTONS];
         self.scroll = 0.0;
         self.text_input_chars.clear();
     }
 }
+
+/// Buttons `InputState` tracks: left, right, middle, and the two side buttons.
+///
+/// Back and Forward used to be untracked, so `is_mouse_pressed(MouseButton::Back)` was always
+/// false — and `input_script` accepted `Click("Back")` / `Click("Forward")` as a silent no-op,
+/// against its own "unknown names are errors" rule. A selftest using them passed while the game
+/// never saw a click. `Other(n)` buttons are still not tracked.
+const MOUSE_BUTTONS: usize = 5;
 
 fn mouse_button_index(btn: MouseButton) -> Option<usize> {
     match btn {
         MouseButton::Left => Some(0),
         MouseButton::Right => Some(1),
         MouseButton::Middle => Some(2),
+        MouseButton::Back => Some(3),
+        MouseButton::Forward => Some(4),
         _ => None,
     }
 }

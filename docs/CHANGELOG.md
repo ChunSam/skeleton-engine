@@ -4,6 +4,31 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.161.1
+
+### Input: stick edges, side buttons, touch and jump fixes
+
+Fixes the four remaining fix-now rows and six backlog rows of the 2026-12-08 input review
+(group 4 in `docs/NEXT_WORK.md`).
+
+- **Stick-bound actions fire once.** `InputMap::just_pressed_with_gamepad` reports an axis binding
+  on the frame it crosses its threshold, not every frame it is held — a stick-bound menu "down"
+  moved 60 rows a second. `just_released_with_gamepad` now reports the crossing back, too.
+- **A gilrs panic releases the pads.** Gamepad input was switched off but whatever was held at
+  that moment stayed held for the session; the pads are now disconnected.
+- **Mouse Back and Forward are tracked.** `InputState` ignored them, so a real side button and a
+  scripted `Click("Back")` both did nothing.
+- **Pinch is summed over the frame**, so its speed no longer depends on the device's event rate.
+- **Touch:** only the first finger drives the emulated mouse; a cancelled touch is not a swipe;
+  focus loss ends every active touch.
+- **Trackpad scrolling** is measured in logical pixels — it was twice as fast on a 2× display.
+- **`InputBuffer`** ignores the stale ground contact a controller reports just after a jump from
+  the ground — until the next airborne report, or once `TAKEOFF_GRACE_SECS` (0.1 s, new) and two frames have passed —
+  which allowed a mid-air second jump. Known limit: a jump that hits a low ceiling and lands with
+  no airborne report in between can lose a press made during that grace.
+- **`InputScript`:** a `KeyPress`/`Click` on a key or button a `KeyDown`/`MouseDown` already holds
+  no longer releases it on the next frame.
+
 ## 0.161.0
 
 ### Network: bounded connects, enforced size cap, no silent disconnects

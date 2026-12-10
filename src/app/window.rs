@@ -393,6 +393,12 @@ impl ApplicationHandler for App {
             // In Docked mode scroll only passes through when the cursor is inside the
             // central panel and egui does not want the pointer.
             WindowEvent::MouseWheel { delta, .. } => {
+                let scale = self
+                    .window
+                    .as_ref()
+                    .map(|w| w.scale_factor() as f32)
+                    .unwrap_or(1.0);
+                let lines = scroll_lines(delta, scale);
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     use crate::app::editor::EditorMode;
@@ -411,32 +417,18 @@ impl ApplicationHandler for App {
                         };
                         if allowed {
                             if let Some(input) = self.world.resource_mut::<InputState>() {
-                                match delta {
-                                    MouseScrollDelta::LineDelta(_, y) => input.add_scroll(y),
-                                    MouseScrollDelta::PixelDelta(p) => {
-                                        input.add_scroll(p.y as f32 / 20.0)
-                                    }
-                                }
+                                input.add_scroll(lines);
                             }
                         }
                     } else {
                         if let Some(input) = self.world.resource_mut::<InputState>() {
-                            match delta {
-                                MouseScrollDelta::LineDelta(_, y) => input.add_scroll(y),
-                                MouseScrollDelta::PixelDelta(p) => {
-                                    input.add_scroll(p.y as f32 / 20.0)
-                                }
-                            }
+                            input.add_scroll(lines);
                         }
                     }
                 }
                 #[cfg(target_arch = "wasm32")]
                 if let Some(input) = self.world.resource_mut::<InputState>() {
-                    match delta {
-                        MouseScrollDelta::LineDelta(_, y) => input.add_scroll(y),
-                        // Convert pixel-delta scroll (trackpad etc.) to lines: 20px ≈ 1 line (empirical)
-                        MouseScrollDelta::PixelDelta(p) => input.add_scroll(p.y as f32 / 20.0),
-                    }
+                    input.add_scroll(lines);
                 }
             }
 
@@ -467,19 +459,27 @@ impl ApplicationHandler for App {
                 // as it was; the defect being fixed is in the letterboxed game path.
                 let logical = Vec2::new(location.x as f32 / scale, location.y as f32 / scale);
                 let pos = self.game_cursor(logical).unwrap_or(logical);
+                // Decided before the phase is applied: `on_touch_ended` forgets the finger.
+                let drives_mouse = self
+                    .world
+                    .resource_mut::<TouchState>()
+                    .is_some_and(|ts| ts.drives_mouse(id, phase));
                 if let Some(ts) = self.world.resource_mut::<TouchState>() {
                     match phase {
                         winit::event::TouchPhase::Started => ts.on_touch_started(id, pos),
                         winit::event::TouchPhase::Moved => ts.on_touch_moved(id, pos),
-                        winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled => {
-                            ts.on_touch_ended(id, pos)
-                        }
+                        winit::event::TouchPhase::Ended => ts.on_touch_ended(id, pos),
+                        winit::event::TouchPhase::Cancelled => ts.on_touch_cancelled(id, pos),
                     }
                 }
                 // Emulate touch as left mouse button (for compatibility with existing UI systems).
                 // `pos` is the mapped position from above — the same value the mouse would
-                // deliver for this physical point.
-                if let Some(input) = self.world.resource_mut::<InputState>() {
+                // deliver for this physical point. Only the first finger down drives it.
+                if let Some(input) = self
+                    .world
+                    .resource_mut::<InputState>()
+                    .filter(|_| drives_mouse)
+                {
                     match phase {
                         winit::event::TouchPhase::Started => {
                             input.set_cursor(pos);
@@ -517,6 +517,10 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 if let Some(input) = self.world.resource_mut::<InputState>() {
                     input.release_all();
+                }
+                // Touches too: no `Ended` will arrive for a finger down at this moment.
+                if let Some(ts) = self.world.resource_mut::<TouchState>() {
+                    ts.cancel_all();
                 }
             }
 
@@ -980,6 +984,10 @@ impl App {
                 "gamepad backend (gilrs) panicked while polling events — disabling gamepad input for this session"
             );
             self.gilrs = None;
+            // Nothing can release a pad now — drop the slots, or whatever was held stays held.
+            if let Some(state) = self.world.resource_mut::<GamepadState>() {
+                state.disconnect_all();
+            }
             return;
         }
         if events.is_empty() {
@@ -1033,10 +1041,49 @@ pub(crate) fn forwards_key_event(egui_wants_keyboard: bool, pressed: bool, held:
     !egui_wants_keyboard || (!pressed && held)
 }
 
+/// Pixels of trackpad travel per scroll "line", in **logical** pixels (empirical).
+const SCROLL_PIXELS_PER_LINE: f32 = 20.0;
+
+/// One wheel event as scroll lines — the formula every platform's wheel path shares.
+///
+/// winit reports `PixelDelta` in physical pixels, so on a 2× display the same finger travel
+/// reported twice the pixels and scrolled twice as fast. Dividing by the scale factor first makes
+/// the 20-pixel line a logical one.
+pub(crate) fn scroll_lines(delta: MouseScrollDelta, scale_factor: f32) -> f32 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => y,
+        MouseScrollDelta::PixelDelta(p) => {
+            p.y as f32 / scale_factor.max(f32::EPSILON) / SCROLL_PIXELS_PER_LINE
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::resources::Letterbox;
+
+    /// The same finger travel scrolls the same distance on a 1× and a 2× display.
+    #[test]
+    fn trackpad_scroll_is_measured_in_logical_pixels() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::MouseScrollDelta;
+        let one_x = scroll_lines(
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 40.0)),
+            1.0,
+        );
+        let two_x = scroll_lines(
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 80.0)),
+            2.0,
+        );
+        assert_eq!(one_x, 2.0);
+        assert_eq!(two_x, one_x, "a Retina trackpad scrolled faster");
+        // Wheel lines are unaffected by the scale factor.
+        assert_eq!(
+            scroll_lines(MouseScrollDelta::LineDelta(0.0, 3.0), 2.0),
+            3.0
+        );
+    }
 
     /// The wasm buffer and the render scale read back from it must agree with the authored canvas
     /// size, including a canvas wider than WebGL2's 2048 limit, where the scale drops below 1.

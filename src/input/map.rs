@@ -220,11 +220,10 @@ impl<A: Eq + Hash + Clone> InputMap<A> {
 
     /// Returns `true` if **any** binding for `action` was newly activated this frame.
     ///
-    /// Axis bindings are included: they contribute `true` when the axis is currently
-    /// above the threshold. True edge-detection (crossing the threshold this frame)
-    /// is not available because `GamepadState` does not record a previous-frame axis
-    /// snapshot. Callers that need one-shot axis edges should apply a per-action
-    /// cooldown in their own system.
+    /// Axis bindings count on the frame the axis **crosses** its threshold — inactive at the end
+    /// of the previous frame, active now — exactly like a key. They used to count on every frame
+    /// the axis was held past the threshold, so a stick-bound menu "down" moved 60 rows a second
+    /// where the same action on a key moved one.
     pub fn just_pressed_with_gamepad(
         &self,
         action: &A,
@@ -239,17 +238,14 @@ impl<A: Eq + Hash + Clone> InputMap<A> {
             || b.gamepad_buttons
                 .iter()
                 .any(|&btn| gamepad.just_pressed(pad, btn))
-            || b.gamepad_axes
-                .iter()
-                .any(|ab| ab.is_active(gamepad.axis(pad, ab.axis)))
+            || b.gamepad_axes.iter().any(|ab| {
+                ab.is_active(gamepad.axis(pad, ab.axis))
+                    && !ab.is_active(gamepad.previous_axis(pad, ab.axis))
+            })
     }
 
-    /// Returns `true` if **any** keyboard key or gamepad button for `action` was
-    /// released this frame.
-    ///
-    /// Axis bindings are **not** included here: `GamepadState` does not track a
-    /// previous-frame axis snapshot, so axis "just released" (threshold crossing
-    /// from active → inactive) cannot be detected without external state.
+    /// Returns `true` if **any** binding for `action` was released this frame — a key, a
+    /// gamepad button, or an axis binding crossing back below its threshold.
     pub fn just_released_with_gamepad(
         &self,
         action: &A,
@@ -264,6 +260,10 @@ impl<A: Eq + Hash + Clone> InputMap<A> {
             || b.gamepad_buttons
                 .iter()
                 .any(|&btn| gamepad.just_released(pad, btn))
+            || b.gamepad_axes.iter().any(|ab| {
+                !ab.is_active(gamepad.axis(pad, ab.axis))
+                    && ab.is_active(gamepad.previous_axis(pad, ab.axis))
+            })
     }
 
     /// Returns the maximum-magnitude active axis value across all `AxisBinding`s
@@ -532,6 +532,36 @@ mod tests {
         let gs = GamepadState::default();
         // Keyboard path irrelevant (not bound); axis 0.0 → inactive → false.
         assert!(!map.just_pressed_with_gamepad(&Act::Left, &input, &gs, 0));
+    }
+
+    /// A stick held past the threshold is one press, not one per frame — the same as a key.
+    #[test]
+    fn a_held_axis_is_just_pressed_once_and_just_released_once() {
+        let mut map: InputMap<Act> = InputMap::new();
+        map.bind_gamepad_axis(
+            Act::Left,
+            AxisBinding::positive(GamepadAxis::LeftStickX, 0.5),
+        );
+        let input = InputState::default();
+        let mut gs = GamepadState::default();
+
+        gs.test_axis(0, GamepadAxis::LeftStickX, 0.8);
+        assert!(map.just_pressed_with_gamepad(&Act::Left, &input, &gs, 0));
+        gs.flush();
+
+        // Still held at 0.8 on the next frame: held, but not a new press.
+        assert!(map.is_pressed_with_gamepad(&Act::Left, &input, &gs, 0));
+        assert!(
+            !map.just_pressed_with_gamepad(&Act::Left, &input, &gs, 0),
+            "a held axis fired again on the second frame"
+        );
+        assert!(!map.just_released_with_gamepad(&Act::Left, &input, &gs, 0));
+        gs.flush();
+
+        gs.test_axis(0, GamepadAxis::LeftStickX, 0.1);
+        assert!(map.just_released_with_gamepad(&Act::Left, &input, &gs, 0));
+        gs.flush();
+        assert!(!map.just_released_with_gamepad(&Act::Left, &input, &gs, 0));
     }
 
     // ── axis_value ────────────────────────────────────────────────────────────
