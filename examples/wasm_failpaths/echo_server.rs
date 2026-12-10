@@ -4,7 +4,8 @@
 //! cargo run --example wasm_failpaths_echo_server
 //! ```
 //!
-//! Deliberately trivial: it echoes every text/binary frame straight back. That is all the
+//! Deliberately trivial: it echoes every text/binary frame straight back — except the two check-3
+//! requests (`SEND-BIG-TEXT`, `SEND-BIG-BINARY`), which it answers with a 1 MiB message. That is all the
 //! `wasm_failpaths` page needs, because the property under test is **"did the message arrive at
 //! all"** — specifically a message sent while the socket was still `CONNECTING`, which the web
 //! client silently dropped until v0.150.2. An echo turns that into something the page can observe
@@ -29,6 +30,12 @@
 
 use std::net::TcpListener;
 use std::thread;
+
+/// Kept in sync with `main.rs` by hand, like the address.
+const BIG_TEXT_REQUEST: &str = "SEND-BIG-TEXT";
+const BIG_BINARY_REQUEST: &str = "SEND-BIG-BINARY";
+/// 1 MiB: 256× the page's 4 KiB limit, small enough to cost nothing on a CI runner.
+const BIG_BYTES: usize = 1024 * 1024;
 
 fn main() {
     let addr = std::env::var("FAILPATHS_ADDR").unwrap_or_else(|_| "127.0.0.1:9007".to_string());
@@ -55,6 +62,26 @@ fn main() {
             println!("client connected");
             loop {
                 match ws.read() {
+                    // Check 3's requests: answer with a message far over the page's
+                    // `max_message_bytes`, once as text and once as binary.
+                    Ok(tungstenite::Message::Text(t)) if t.as_str() == BIG_TEXT_REQUEST => {
+                        println!("recv text: {t} — sending {BIG_BYTES} bytes of text");
+                        if ws
+                            .send(tungstenite::Message::Text("x".repeat(BIG_BYTES).into()))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(tungstenite::Message::Text(t)) if t.as_str() == BIG_BINARY_REQUEST => {
+                        println!("recv text: {t} — sending {BIG_BYTES} bytes of binary");
+                        if ws
+                            .send(tungstenite::Message::Binary(vec![0u8; BIG_BYTES].into()))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Ok(msg @ tungstenite::Message::Text(_))
                     | Ok(msg @ tungstenite::Message::Binary(_)) => {
                         match &msg {

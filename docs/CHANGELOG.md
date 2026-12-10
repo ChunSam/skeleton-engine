@@ -4,6 +4,45 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.161.0
+
+### Network: bounded connects, enforced size cap, no silent disconnects
+
+Fixes the six fix-now rows and four backlog rows of the 2026-12-08 network review (group 3 in
+`docs/NEXT_WORK.md`).
+
+- **Native connect has a deadline.** New `NetworkConfig::connect_timeout` (default
+  `DEFAULT_CONNECT_TIMEOUT`, 10 s) bounds the TCP connect and the WebSocket handshake together —
+  re-armed with the time left before every read and write, so a peer dripping bytes cannot
+  stretch it. Name resolution is not covered (std has no timeout for it). A server
+  that accepted the connection and never answered used to hold the client thread forever, with
+  no event and no way for `disconnect()` or `Drop` to end it. ⚠️ **Breaking** for code that
+  builds `NetworkConfig` with a struct literal and no `..Default::default()`.
+- **`max_message_bytes` bounds what is buffered.** Native passes it to tungstenite, which
+  refuses a single frame from its header and a fragmented message once its fragments pass the
+  limit; the old check ran after tungstenite had already accepted up to 64 MiB. The web client
+  checks binary length, and text's UTF-16 length, before copying into linear memory; text
+  within that precheck is copied (at most 3× the limit) and then checked in bytes. ⚠️ **Behaviour change:** an oversized message now ends the connection on
+  both targets — `MessageTooLarge`, then `Disconnected`. A refused frame cannot be skipped, so
+  the native client could not carry on, and the web client follows the same policy.
+- **A failed send reports the disconnect.** Native used to end its thread on a send error with no
+  event, so a game waiting for `Disconnected` stayed "connected". A send or read failure on an
+  open connection now sends `Error` then `Disconnected`. (Unchanged: a connect that fails sends
+  only `Error`, and a close by the peer only `Disconnected`.)
+- **A full receive queue keeps lifecycle events.** `Connected`, `Disconnected`, `Error` and
+  `MessageTooLarge` are always queued, even past `max_pending_events`, and the overflow marker
+  never displaces one.
+- **`SnapshotBuffer::push` replaces the value on an equal stamp** instead of keeping the older
+  one, so two snapshots in one frame keep the newer position. Non-finite stamps are ignored.
+- **Web sends on a closing or closed socket return `false`.** The browser discards them
+  silently; `try_send_*` used to report success. Native already returned `false`.
+- **Clearer logs.** A native send after the connection ended logs "connection closed", not
+  "send queue full". A web `disconnect()` before the socket opened logs how many queued
+  messages it dropped.
+
+The `wasm_failpaths` browser check gains a third path: 1 MiB text and binary messages against a
+4 KiB limit must each be refused and close the socket, and a send on the closed socket must fail.
+
 ## 0.160.1
 
 ### Scenes, hierarchy, camera and GPU state stop leaking or drifting

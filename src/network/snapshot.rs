@@ -64,12 +64,25 @@ impl<T: Lerp> SnapshotBuffer<T> {
         }
     }
 
-    /// Records a snapshot stamped at client time `t` (seconds, monotonic). Out-of-order or duplicate
-    /// stamps (`t` not strictly greater than the latest) are ignored so the buffer stays monotonic;
-    /// the oldest snapshot is dropped once `capacity` is exceeded.
+    /// Records a snapshot stamped at client time `t` (seconds, monotonic). A stamp older than the
+    /// latest is ignored so the buffer stays monotonic; a stamp **equal** to the latest replaces
+    /// its value, because it arrived later. A non-finite stamp is ignored. The oldest snapshot is
+    /// dropped once `capacity` is exceeded.
+    ///
+    /// Replace-on-equal matters for a game that stamps with its frame clock, as `netplay_game`
+    /// does: two snapshots arriving in one frame share a stamp, and keeping the first threw the
+    /// newer position away. A NaN stamp used to pass the `t <= latest` check (every comparison
+    /// with NaN is false) and break the ordering every later push relies on.
     pub fn push(&mut self, t: f64, value: T) {
-        if let Some(back) = self.samples.back() {
-            if t <= back.t {
+        if !t.is_finite() {
+            return;
+        }
+        if let Some(back) = self.samples.back_mut() {
+            if t < back.t {
+                return;
+            }
+            if t == back.t {
+                back.value = value;
                 return;
             }
         }

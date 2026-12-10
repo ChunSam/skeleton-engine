@@ -11,6 +11,7 @@ fn network_config_defaults() {
         cfg.read_timeout, DEFAULT_READ_TIMEOUT,
         "read_timeout defaults to the historical 5 ms"
     );
+    assert_eq!(cfg.connect_timeout, DEFAULT_CONNECT_TIMEOUT);
 }
 
 #[test]
@@ -53,11 +54,11 @@ fn network_bounded_channel_drops_on_full() {
 
 #[test]
 fn receive_queue_reports_full_when_capacity_reached() {
-    // capacity=1: pushing the first event fills the queue; the second event
-    // triggers first-overflow handling, which displaces the queued event and
+    // capacity=1: pushing the first message fills the queue; the second
+    // triggers first-overflow handling, which displaces the queued message and
     // installs the marker with dropped=2 (one displaced + one rejected).
     let buffer = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
-    push_event_bounded(&buffer, NetworkEvent::Connected, 1);
+    push_event_bounded(&buffer, NetworkEvent::TextMessage("first".into()), 1);
     push_event_bounded(&buffer, NetworkEvent::TextMessage("dropped".into()), 1);
     let events: Vec<_> = buffer.lock().unwrap().iter().cloned().collect();
     assert!(matches!(
@@ -66,6 +67,22 @@ fn receive_queue_reports_full_when_capacity_reached() {
             dropped: 2,
             capacity: 1
         }]
+    ));
+
+    // A queued `Connected` is never the displaced slot — this test used to pin the opposite.
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    push_event_bounded(&buffer, NetworkEvent::Connected, 1);
+    push_event_bounded(&buffer, NetworkEvent::TextMessage("dropped".into()), 1);
+    let events: Vec<_> = buffer.lock().unwrap().iter().cloned().collect();
+    assert!(matches!(
+        events.as_slice(),
+        [
+            NetworkEvent::Connected,
+            NetworkEvent::ReceiveQueueFull {
+                dropped: 1,
+                capacity: 1
+            }
+        ]
     ));
 }
 
@@ -289,9 +306,29 @@ fn snapshot_buffer_ignores_out_of_order_stamps() {
     let mut buf: SnapshotBuffer<f32> = SnapshotBuffer::new();
     buf.push(2.0, 2.0);
     buf.push(1.0, 9.0); // stale → ignored
-    buf.push(2.0, 9.0); // duplicate stamp → ignored
     assert_eq!(buf.len(), 1);
     assert_eq!(buf.sample(5.0), Some(2.0));
+}
+
+/// Two snapshots stamped with the same frame clock: the later one is the newer position.
+#[test]
+fn snapshot_buffer_a_duplicate_stamp_replaces_the_value() {
+    let mut buf: SnapshotBuffer<f32> = SnapshotBuffer::new();
+    buf.push(1.0, 1.0);
+    buf.push(1.0, 7.0);
+    assert_eq!(buf.len(), 1);
+    assert_eq!(buf.sample(1.0), Some(7.0));
+}
+
+#[test]
+fn snapshot_buffer_ignores_a_non_finite_stamp() {
+    let mut buf: SnapshotBuffer<f32> = SnapshotBuffer::new();
+    buf.push(1.0, 1.0);
+    buf.push(f64::NAN, 50.0);
+    buf.push(f64::INFINITY, 50.0);
+    buf.push(2.0, 3.0);
+    assert_eq!(buf.len(), 2);
+    assert_eq!(buf.sample(1.5), Some(2.0), "still a monotonic pair");
 }
 
 #[test]
@@ -427,4 +464,226 @@ fn network_config_max_buffered_bytes_defaults_to_none() {
         cfg.max_buffered_bytes, None,
         "max_buffered_bytes should default to None"
     );
+}
+
+// ── Socket-level tests against a real local listener ─────────────────────────────────────────
+//
+// Each waits on a wall-clock bound rather than a frame count: the client thread runs on its own
+// schedule. The bounds are generous; a pass takes milliseconds.
+
+/// Drains `client` until `done` returns true for the accumulated events or `bound` elapses.
+fn poll_until(
+    client: &mut native::NetworkClient,
+    bound: std::time::Duration,
+    mut done: impl FnMut(&[NetworkEvent]) -> bool,
+) -> Vec<NetworkEvent> {
+    let start = std::time::Instant::now();
+    let mut seen = Vec::new();
+    while start.elapsed() < bound {
+        seen.extend(client.poll());
+        if done(&seen) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    seen
+}
+
+/// A server that accepts TCP and never answers the upgrade must not hold the client forever.
+/// Before the fix `tungstenite::connect` blocked with no timeout: no event ever arrived.
+#[test]
+fn a_silent_server_times_the_connect_out() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Accept and hold the stream open without ever writing a byte.
+    let holder = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        drop(stream);
+    });
+    let cfg = NetworkConfig {
+        connect_timeout: std::time::Duration::from_millis(200),
+        ..Default::default()
+    };
+    let mut client = native::NetworkClient::connect_with_config(&format!("ws://{addr}"), cfg);
+    let started = std::time::Instant::now();
+    let seen = poll_until(&mut client, std::time::Duration::from_secs(2), |e| {
+        e.iter().any(|e| matches!(e, NetworkEvent::Error(_)))
+    });
+    assert!(
+        seen.iter().any(|e| matches!(e, NetworkEvent::Error(_))),
+        "no Error within 2 s of a 200 ms connect timeout: {seen:?}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(!client.is_connected());
+    holder.join().unwrap();
+}
+
+/// A peer that drips the handshake response one byte at a time must not outlast the deadline.
+/// A timeout set once bounds each read, not the handshake: every byte would re-arm it.
+#[test]
+fn a_dripping_handshake_still_times_out() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 1024];
+        let _ = stream.read(&mut request);
+        // A valid-looking status line, one byte per 50 ms, never finishing the headers.
+        for byte in b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nX-Drip: " {
+            if stream.write_all(&[*byte]).is_err() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+    let cfg = NetworkConfig {
+        connect_timeout: std::time::Duration::from_millis(300),
+        ..Default::default()
+    };
+    let mut client = native::NetworkClient::connect_with_config(&format!("ws://{addr}"), cfg);
+    let started = std::time::Instant::now();
+    let seen = poll_until(&mut client, std::time::Duration::from_secs(2), |e| {
+        e.iter().any(|e| matches!(e, NetworkEvent::Error(_)))
+    });
+    let took = started.elapsed();
+    assert!(
+        seen.iter().any(|e| matches!(e, NetworkEvent::Error(_))),
+        "the drip outlasted a 300 ms deadline by 2 s: {seen:?}"
+    );
+    assert!(
+        took < std::time::Duration::from_secs(1),
+        "the deadline held only per read: {took:?}"
+    );
+    server.join().unwrap();
+}
+
+/// The peer resets the connection while the client thread is inside `send`: the read path never
+/// runs, so only the send path can report it. It used to return with no event at all.
+///
+/// Deterministic by construction, with no sleep to race: the server completes the handshake,
+/// then blocks until the first byte of the client's frame arrives (`peek`, which reads nothing).
+/// From that moment the client is inside `send` writing 32 MiB — far more than the loopback
+/// buffers hold, and the server never reads — so it is still blocked there when the server drops
+/// the socket. Closing a socket with unread data makes the kernel send RST, so the blocked write
+/// fails; the read path cannot run first because the thread is inside the write.
+#[test]
+fn a_send_failure_reports_disconnected() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let ws = tungstenite::accept(stream).unwrap();
+        // Bounded, so a regression that never sends fails the test instead of hanging `join`.
+        ws.get_ref()
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut first = [0u8; 1];
+        let peeked = ws.get_ref().peek(&mut first).unwrap_or(0);
+        drop(ws);
+        peeked
+    });
+    let payload = vec![0u8; 32 * 1024 * 1024];
+    let mut client = native::NetworkClient::connect(&format!("ws://{addr}"));
+    client.send_bytes(&payload);
+    let seen = poll_until(&mut client, std::time::Duration::from_secs(5), |e| {
+        e.iter()
+            .any(|e| matches!(e, NetworkEvent::Disconnected { .. }))
+    });
+    assert_eq!(
+        server.join().unwrap(),
+        1,
+        "the server never saw the frame start — the send never began"
+    );
+    let error = seen.iter().find_map(|e| match e {
+        NetworkEvent::Error(m) => Some(m.clone()),
+        _ => None,
+    });
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, NetworkEvent::Disconnected { .. })),
+        "a failed send must deliver Disconnected: {seen:?}"
+    );
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|m| m.starts_with("send failed")),
+        "the failure must come from the send path, not the read path: {error:?}"
+    );
+    assert!(!client.is_connected());
+}
+
+/// An oversized message is refused from its frame header, before the payload exists.
+///
+/// The server sends **only** a header declaring 8 MiB — under tungstenite's default 16 MiB frame
+/// cap, so the old after-the-fact `data.len()` check would wait for a payload that never comes
+/// and report nothing. The fix reports `MessageTooLarge` with the declared size and closes.
+#[test]
+fn an_oversized_message_is_refused_from_its_header() {
+    use std::io::Write;
+    const DECLARED: u64 = 8 * 1024 * 1024;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        // FIN + binary opcode, unmasked, 64-bit extended length — and no payload.
+        let mut header = vec![0x82, 127];
+        header.extend_from_slice(&DECLARED.to_be_bytes());
+        ws.get_mut().write_all(&header).unwrap();
+        ws.get_mut().flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    });
+    let cfg = NetworkConfig {
+        max_message_bytes: 1024,
+        ..Default::default()
+    };
+    let mut client = native::NetworkClient::connect_with_config(&format!("ws://{addr}"), cfg);
+    let seen = poll_until(&mut client, std::time::Duration::from_secs(2), |e| {
+        e.iter()
+            .any(|e| matches!(e, NetworkEvent::Disconnected { .. }))
+    });
+    assert!(
+        seen.iter().any(|e| matches!(
+            e,
+            NetworkEvent::MessageTooLarge { len, limit: 1024 } if *len == DECLARED as usize
+        )),
+        "the declared 8 MiB must be refused from the header: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, NetworkEvent::Disconnected { .. })),
+        "the connection cannot resync after a refused frame, so it must end: {seen:?}"
+    );
+    server.join().unwrap();
+}
+
+/// A message at exactly the limit still arrives — the cap is `>`, as the old check was.
+#[test]
+fn a_message_at_the_limit_is_delivered() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        ws.send(tungstenite::Message::Binary(vec![7u8; 1024].into()))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    });
+    let cfg = NetworkConfig {
+        max_message_bytes: 1024,
+        ..Default::default()
+    };
+    let mut client = native::NetworkClient::connect_with_config(&format!("ws://{addr}"), cfg);
+    let seen = poll_until(&mut client, std::time::Duration::from_secs(2), |e| {
+        e.iter()
+            .any(|e| matches!(e, NetworkEvent::BinaryMessage(_)))
+    });
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, NetworkEvent::BinaryMessage(b) if b.len() == 1024)),
+        "{seen:?}"
+    );
+    server.join().unwrap();
 }

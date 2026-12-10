@@ -8,8 +8,8 @@ mod system;
 mod wasm_impl;
 
 pub use event::{
-    NetworkConfig, NetworkEvent, DEFAULT_MAX_MESSAGE_BYTES, DEFAULT_MAX_PENDING_EVENTS,
-    DEFAULT_MAX_PENDING_MESSAGES, DEFAULT_READ_TIMEOUT,
+    NetworkConfig, NetworkEvent, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_MESSAGE_BYTES,
+    DEFAULT_MAX_PENDING_EVENTS, DEFAULT_MAX_PENDING_MESSAGES, DEFAULT_READ_TIMEOUT,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::NetworkClient;
@@ -70,27 +70,54 @@ impl EventQueue for Vec<NetworkEvent> {
     }
 }
 
+/// Events that tell the game the connection's state changed (or why it is about to). They are
+/// never dropped for space.
+fn is_lifecycle(event: &NetworkEvent) -> bool {
+    matches!(
+        event,
+        NetworkEvent::Connected
+            | NetworkEvent::Disconnected { .. }
+            | NetworkEvent::Error(_)
+            // Ends the connection since v0.161.0, so at most one per connection — and it is the
+            // only explanation of the `Disconnected` that follows.
+            | NetworkEvent::MessageTooLarge { .. }
+    )
+}
+
 /// Appends `event`, or accounts for it in an overflow marker when the queue is at `capacity`.
 ///
-/// Invariant: `queued() ≤ capacity` at all times. The newest slot is reserved for a
-/// `ReceiveQueueFull` marker once the first overflow occurs. Entries older than the newest are
-/// never modified or removed after they are queued. The marker itself displaces the youngest
-/// real event on first install (counted in `dropped`, hence it starts at 2 — one displaced, one
-/// rejected); after that, subsequent rejections only increment `dropped`.
+/// `capacity` bounds **messages**. Lifecycle events (`Connected`, `Disconnected`, `Error`,
+/// `MessageTooLarge`) are
+/// always appended, even past it: they used to be counted and dropped like any message, so a
+/// burst of over `capacity` messages followed by a close delivered no `Disconnected` at all, and
+/// a game waiting on it never left its "connected" state. A connection produces a handful of
+/// them at most, so the overshoot is a few slots, not a growth path.
+///
+/// For messages: the newest slot is reserved for a `ReceiveQueueFull` marker once the first
+/// overflow occurs. Entries older than the newest are never modified or removed after they are
+/// queued. The marker displaces the youngest *message* on first install (counted in `dropped`,
+/// hence it starts at 2 — one displaced, one rejected); it never displaces a lifecycle event —
+/// when one is newest the marker is appended after it, starting at 1. After that, subsequent
+/// rejections only increment `dropped`.
 fn push_bounded(queue: &mut impl EventQueue, event: NetworkEvent, capacity: usize) {
-    if queue.queued() < capacity {
+    if queue.queued() < capacity || is_lifecycle(&event) {
         queue.push_newest(event);
         return;
     }
-    if let Some(NetworkEvent::ReceiveQueueFull { dropped, .. }) = queue.newest_mut() {
+    match queue.newest_mut() {
         // Marker already present — just accumulate the drop count.
-        *dropped += 1;
-    } else {
-        queue.pop_newest();
-        queue.push_newest(NetworkEvent::ReceiveQueueFull {
-            dropped: 2,
+        Some(NetworkEvent::ReceiveQueueFull { dropped, .. }) => *dropped += 1,
+        Some(newest) if !is_lifecycle(newest) => {
+            queue.pop_newest();
+            queue.push_newest(NetworkEvent::ReceiveQueueFull {
+                dropped: 2,
+                capacity,
+            });
+        }
+        _ => queue.push_newest(NetworkEvent::ReceiveQueueFull {
+            dropped: 1,
             capacity,
-        });
+        }),
     }
 }
 
@@ -206,6 +233,40 @@ mod policy_tests {
             summarize(&wasm),
             vec!["connected", "text:s1", "bin:2", "full:6/4"],
             "slots 0-2 intact; s3 displaced by the marker, then 5 overflows → dropped=6"
+        );
+    }
+
+    /// A full queue still delivers the close. Both containers, because the policy is shared.
+    #[test]
+    fn lifecycle_events_survive_a_full_queue_on_both_targets() {
+        let cap = 3;
+        let mut native = std::collections::VecDeque::new();
+        let mut wasm: Vec<NetworkEvent> = Vec::new();
+        let mut script = vec![NetworkEvent::Connected];
+        script.extend((0..10).map(|i| NetworkEvent::TextMessage(format!("m{i}"))));
+        script.push(NetworkEvent::Error("reset".into()));
+        script.push(NetworkEvent::Disconnected {
+            reason: "error".into(),
+        });
+        // A late message after the lifecycle events is still bounded, not appended.
+        script.push(NetworkEvent::TextMessage("late".into()));
+        for event in script {
+            push_bounded(&mut native, event.clone(), cap);
+            push_bounded(&mut wasm, event, cap);
+        }
+        let n: Vec<_> = native.iter().cloned().collect();
+        assert_eq!(summarize(&n), summarize(&wasm), "targets diverged");
+        assert_eq!(
+            summarize(&wasm),
+            vec![
+                "connected",
+                "text:m0",
+                "full:9/3",
+                "Error(\"reset\")",
+                "Disconnected { reason: \"error\" }",
+                "full:1/3",
+            ],
+            "the close must survive the overflow, and the marker must not displace it"
         );
     }
 

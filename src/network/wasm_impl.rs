@@ -100,44 +100,53 @@ impl NetworkClient {
         ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
 
         let buf = buffer.clone();
+        let message_socket = ws.clone();
         let on_message =
             Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
+                // Size first, copy second. `as_string()` and `Uint8Array::to_vec()` both copy the
+                // whole payload into linear memory, and the check used to come after them — so one
+                // huge message could abort the page before `max_message_bytes` was ever consulted.
+                // The browser has no receive cap of its own to lean on.
                 let data = ev.data();
-                if let Some(text) = data.as_string() {
-                    if text.len() > max_message_bytes {
-                        push_event_bounded(
-                            &buf,
-                            NetworkEvent::MessageTooLarge {
-                                len: text.len(),
-                                limit: max_message_bytes,
-                            },
-                            max_pending_events,
-                        );
-                    } else {
-                        push_event_bounded(
-                            &buf,
-                            NetworkEvent::TextMessage(text),
-                            max_pending_events,
-                        );
-                    }
+                let oversized = if let Some(text) = data.dyn_ref::<js_sys::JsString>() {
+                    // UTF-16 units ≤ UTF-8 bytes, so a length over the limit is over in bytes
+                    // too. Under it, the copy is at most 3× the limit and is checked again below.
+                    let units = text.length() as usize;
+                    (units > max_message_bytes).then_some(units)
+                } else if let Some(buffer) = data.dyn_ref::<js_sys::ArrayBuffer>() {
+                    let len = buffer.byte_length() as usize;
+                    (len > max_message_bytes).then_some(len)
                 } else {
-                    let array = js_sys::Uint8Array::new(&data);
-                    let bytes = array.to_vec();
-                    if bytes.len() > max_message_bytes {
+                    None
+                };
+                let event = match oversized {
+                    Some(len) => Err(len),
+                    None => match data.as_string() {
+                        Some(text) if text.len() > max_message_bytes => Err(text.len()),
+                        Some(text) => Ok(NetworkEvent::TextMessage(text)),
+                        None => Ok(NetworkEvent::BinaryMessage(
+                            js_sys::Uint8Array::new(&data).to_vec(),
+                        )),
+                    },
+                };
+                match event {
+                    Ok(event) => push_event_bounded(&buf, event, max_pending_events),
+                    Err(len) => {
                         push_event_bounded(
                             &buf,
                             NetworkEvent::MessageTooLarge {
-                                len: bytes.len(),
+                                len,
                                 limit: max_message_bytes,
                             },
                             max_pending_events,
                         );
-                    } else {
-                        push_event_bounded(
-                            &buf,
-                            NetworkEvent::BinaryMessage(bytes),
-                            max_pending_events,
-                        );
+                        // The native client cannot skip a refused frame and closes; this one
+                        // could carry on, but the policy is shared so a game sees one behaviour.
+                        // `onclose` then delivers `Disconnected`. (1009 is reserved for the
+                        // browser itself — `close()` accepts only 1000 and 3000–4999.)
+                        message_socket
+                            .close_with_code_and_reason(1000, "message too large")
+                            .ok();
                     }
                 }
             });
@@ -228,6 +237,12 @@ impl NetworkClient {
         if socket.ready_state() == web_sys::WebSocket::CONNECTING {
             return self.queue_until_open(OutMsg::Binary(data.to_vec()));
         }
+        // A CLOSING/CLOSED socket accepts `send` without throwing and discards the data (per the
+        // WebSocket spec), so `is_ok()` reported success for a message that went nowhere. The
+        // native client returns `false` once its thread has ended; this matches it.
+        if socket.ready_state() != web_sys::WebSocket::OPEN {
+            return false;
+        }
         if let Some(limit) = self.max_buffered_bytes {
             if socket.buffered_amount() >= limit {
                 log::warn!(
@@ -252,6 +267,10 @@ impl NetworkClient {
         if socket.ready_state() == web_sys::WebSocket::CONNECTING {
             return self.queue_until_open(OutMsg::Text(text));
         }
+        // See `try_send_bytes`: a closing socket swallows the send.
+        if socket.ready_state() != web_sys::WebSocket::OPEN {
+            return false;
+        }
         if let Some(limit) = self.max_buffered_bytes {
             if socket.buffered_amount() >= limit {
                 log::warn!(
@@ -268,6 +287,14 @@ impl NetworkClient {
 
     pub fn disconnect(&self) {
         if let Some(socket) = &self.socket {
+            // Closing while CONNECTING means `onopen` never fires, so anything queued for it is
+            // gone. Say so — a lost join message was otherwise invisible.
+            let dropped = std::mem::take(&mut *self.pending.borrow_mut()).len();
+            if dropped > 0 {
+                log::warn!(
+                    "network: disconnect before the socket opened — {dropped} queued message(s) dropped"
+                );
+            }
             socket.close().ok();
         }
     }
