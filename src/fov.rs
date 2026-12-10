@@ -197,17 +197,35 @@ impl FovMap {
     /// Recomputes the visible set for an observer at `origin` seeing out to `radius` cells
     /// (Euclidean: a cell is in range when `dx² + dy² ≤ radius²`). Clears the previous visible set
     /// first, always marks `origin` visible, and folds every newly-seen cell into `revealed`.
+    /// An `origin` **off the map** sees nothing: the visible set is left empty.
     ///
     /// Uses recursive shadowcasting over 8 octants: an opaque cell is itself lit (you see the wall)
     /// and then casts a shadow over everything behind it. `radius ≤ 0` lights only `origin`.
     pub fn compute(&mut self, origin: IVec2, radius: i32) {
         self.clear_visible();
+        // An observer off the map sees nothing — not even the map cells right beside it.
+        if self.index(origin.x, origin.y).is_none() {
+            return;
+        }
         self.light(origin.x, origin.y); // the observer always sees its own cell
         if radius <= 0 {
             return;
         }
+        // Scan only as deep as the map reaches: row `j` of an octant is the cells at Chebyshev
+        // distance `j`, so nothing in the map lies past the farthest edge. Without this a huge
+        // radius scanned ~radius² empty cells (a 5×5 map at radius 40,000 took seconds). The
+        // circle test keeps the caller's radius, in i64 so `radius²` cannot overflow.
+        let (ox, oy) = (i64::from(origin.x), i64::from(origin.y));
+        let reach = ox
+            .abs()
+            .max((ox - i64::from(self.width - 1)).abs())
+            .max(oy.abs())
+            .max((oy - i64::from(self.height - 1)).abs());
+        let max_row = i64::from(radius).min(reach);
+        let max_row = i32::try_from(max_row).unwrap_or(i32::MAX);
+        let radius_sq = i64::from(radius) * i64::from(radius);
         for oct in OCTANTS {
-            self.cast_light(origin, 1, 1.0, 0.0, radius, oct);
+            self.cast_light(origin, 1, 1.0, 0.0, max_row, radius_sq, oct);
         }
     }
 
@@ -244,6 +262,14 @@ impl FovMap {
         }
     }
 
+    /// Whether `(x, y)` stops light during [`compute`](Self::compute): an opaque cell, or any
+    /// cell **off the map**, so a scan stops at the map edge instead of running on to `radius`
+    /// through empty space. (Public
+    /// [`is_opaque`](Self::is_opaque) still reads `false` off-map: there is no recorded wall.)
+    fn blocks_sight(&self, x: i32, y: i32) -> bool {
+        self.index(x, y).map(|i| self.opaque[i]).unwrap_or(true)
+    }
+
     /// Marks `(x, y)` visible and revealed if it is in bounds.
     fn light(&mut self, x: i32, y: i32) {
         if let Some(i) = self.index(x, y) {
@@ -255,28 +281,34 @@ impl FovMap {
     /// Recursive shadowcasting for one octant (RogueBasin's algorithm). `row` is the scan distance
     /// to start at; `start`/`end` are the slopes bounding the still-lit angular sweep. A run of
     /// opaque cells narrows the sweep; a child scan handles the sub-sweep before the blocker.
+    ///
+    /// `max_row` is the deepest row scanned (the radius clamped to the map); `radius_sq` the
+    /// caller's squared radius for the circular cut-off.
+    #[allow(clippy::too_many_arguments)]
     fn cast_light(
         &mut self,
         origin: IVec2,
         row: i32,
         mut start: f32,
         end: f32,
-        radius: i32,
+        max_row: i32,
+        radius_sq: i64,
         oct: Octant,
     ) {
         if start < end {
             return;
         }
-        let radius_sq = radius * radius;
-        for j in row..=radius {
+        for j in row..=max_row {
             let dy = -j;
             let mut dx = -j - 1;
             let mut blocked = false;
             let mut new_start = 0.0f32;
             while dx <= 0 {
                 dx += 1;
-                let cx = origin.x + dx * oct.xx + dy * oct.xy;
-                let cy = origin.y + dx * oct.yx + dy * oct.yy;
+                // Wrapping: a far off-map observer's cells are all off-map anyway, and `light`
+                // ignores them; this only keeps the arithmetic from panicking in debug builds.
+                let cx = origin.x.wrapping_add(dx * oct.xx).wrapping_add(dy * oct.xy);
+                let cy = origin.y.wrapping_add(dx * oct.yx).wrapping_add(dy * oct.yy);
                 // Slopes of this cell's left and right edges (dy is always ≤ -1 here, so the
                 // denominators are never zero).
                 let l_slope = (dx as f32 - 0.5) / (dy as f32 + 0.5);
@@ -286,22 +318,22 @@ impl FovMap {
                 } else if end > l_slope {
                     break;
                 }
-                if dx * dx + dy * dy <= radius_sq {
+                if i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy) <= radius_sq {
                     self.light(cx, cy);
                 }
                 if blocked {
-                    if self.is_opaque(cx, cy) {
+                    if self.blocks_sight(cx, cy) {
                         new_start = r_slope;
                         continue;
                     } else {
                         blocked = false;
                         start = new_start;
                     }
-                } else if self.is_opaque(cx, cy) && j < radius {
+                } else if self.blocks_sight(cx, cy) && j < max_row {
                     // A blocker mid-sweep: recurse on the sub-sweep to its left, then keep scanning
                     // this row from the blocker's right edge.
                     blocked = true;
-                    self.cast_light(origin, j + 1, start, l_slope, radius, oct);
+                    self.cast_light(origin, j + 1, start, l_slope, max_row, radius_sq, oct);
                     new_start = r_slope;
                 }
             }
@@ -344,6 +376,85 @@ impl FovMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs hang test `name` in a killable child process — see [`crate::test_util::bounded`].
+    fn bounded(name: &str, f: impl FnOnce()) {
+        crate::test_util::bounded(module_path!(), name, f)
+    }
+
+    /// Group 6 fix-now: a huge radius on a tiny map must return promptly (the scan ran to
+    /// `radius` regardless of map size) and must not overflow `radius * radius` (debug panic
+    /// from 46,341).
+    #[test]
+    fn huge_radius_on_small_map_returns() {
+        bounded("huge_radius_on_small_map_returns", || {
+            let mut fov = FovMap::new(5, 5);
+            // 40,000 does not overflow — it is the hang half (~6·10^9 cell visits unbounded).
+            fov.compute(IVec2::ZERO, 40_000);
+            fov.compute(IVec2::ZERO, 50_000);
+            assert!(fov.is_visible(4, 4), "whole open map visible");
+            fov.compute(IVec2::new(2, 2), i32::MAX);
+            assert!(fov.is_visible(0, 0) && fov.is_visible(4, 4));
+            // Far off-map observer with a huge radius: no overflow, no hang.
+            fov.compute(IVec2::new(-1_000_000_000, 7), i32::MAX);
+        });
+    }
+
+    /// Clamping the scan depth to the map must not change the Euclidean edge of the circle.
+    #[test]
+    fn radius_clamp_keeps_the_euclidean_circle() {
+        let mut fov = FovMap::new(4, 4);
+        fov.compute(IVec2::ZERO, 4);
+        assert!(fov.is_visible(3, 2), "dist² 13 ≤ 16");
+        assert!(!fov.is_visible(3, 3), "dist² 18 > 16");
+    }
+
+    /// **Pins current behaviour, not a promise.** Sight passes through a diagonal wall gap
+    /// (walls at (1,0) and (0,1)) — both `compute` and `line_of_sight` see (3,3) — while
+    /// `find_path_diagonal` forbids that corner cut, so the cell is seen but unreachable. Group 6
+    /// investigated it (2026-12-10) and left it as-is; if sight is ever made to match movement,
+    /// flip these assertions on purpose.
+    #[test]
+    fn diagonal_wall_gap_leaks_sight_but_not_movement() {
+        let mut fov = FovMap::new(6, 6);
+        fov.set_opaque(1, 0, true);
+        fov.set_opaque(0, 1, true);
+        fov.compute(IVec2::ZERO, 5);
+        assert!(fov.is_visible(1, 1) && fov.is_visible(2, 2) && fov.is_visible(3, 3));
+        assert!(fov.line_of_sight(IVec2::ZERO, IVec2::new(3, 3)));
+        let mut grid = crate::PathGrid::new(6, 6);
+        grid.set_walkable(1, 0, false);
+        grid.set_walkable(0, 1, false);
+        assert_eq!(
+            crate::find_path_diagonal(&grid, IVec2::ZERO, IVec2::new(3, 3)),
+            None
+        );
+    }
+
+    /// An off-map observer sees nothing, even one standing right next to the edge (x = -1).
+    #[test]
+    fn off_map_observer_sees_nothing_in_the_map() {
+        let mut fov = FovMap::new(5, 5);
+        fov.compute(IVec2::new(-1, 2), 10);
+        for y in 0..5 {
+            for x in 0..5 {
+                assert!(!fov.is_visible(x, y), "({x},{y}) seen from off-map");
+            }
+        }
+    }
+
+    /// An observer on the edge still sees the whole open map (off-map cells block only what
+    /// lies behind them, which is off-map too).
+    #[test]
+    fn edge_observer_still_sees_the_open_map() {
+        let mut fov = FovMap::new(5, 5);
+        fov.compute(IVec2::new(0, 2), 10);
+        for y in 0..5 {
+            for x in 0..5 {
+                assert!(fov.is_visible(x, y), "({x},{y}) hidden");
+            }
+        }
+    }
 
     #[test]
     fn open_field_sees_everything_within_radius() {

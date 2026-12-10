@@ -4,6 +4,33 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.163.0
+
+### Map and pathing: tilemap rebuilds, bounded FOV, safe steering
+
+Fixes the two fix-now rows and eight backlog rows of the 2026-12-08 map/pathing review (group 6 in
+`docs/NEXT_WORK.md`); two more rows were investigated and pinned, not changed.
+
+- **Tilemaps rebuild when their layout changes.** Changing `origin`, `tile_size`, `projection`, `z`
+  or the atlas now moves the tiles (a `bump_generation` with no cell change used to do nothing and
+  then clone the grid twice every frame). A replaced same-size `Tilemap`, a shortened row, and a
+  changed `TilemapAutotile` or `TileAnimationSet` are picked up too. A scene reset drops the
+  cached tile entities without despawning them — a reused entity id could delete the player.
+- **Tile animation no longer stalls** after ~36 h; elapsed time wraps within one cycle.
+- **`FovMap::compute` is bounded.** A huge radius on a small map returned only after seconds, or
+  panicked on `i32` overflow; the scan now stops at the map edge. Off-map cells block light, and
+  an off-map observer sees nothing.
+- **`cell_at_world`** returns `None` for NaN or infinite input and past the end of a short row.
+- **`find_path` / `find_path_diagonal`** return `None` from a wall or off-map start, as they
+  already did for the goal.
+- **`DungeonParams`:** a `min_leaf` of 0 or less is treated as 1 instead of splitting 2^depth times.
+- **Steering:** `Seek`/`Arrive` cap a step at the remaining distance, so a chaser stops on its
+  target instead of jittering across it; `Arrive` with a negative stop radius no longer turns NaN.
+- `PartialEq` is now derived for `TilemapAtlas`, `TileAnimation`, `TileAnimationSet`,
+  `TilemapAutotile`, `AutotileMode` and `TerrainRule`.
+- Unchanged, now documented: light leaks through a diagonal wall gap that `find_path_diagonal`
+  will not cut, and removing a steering behaviour keeps the last `SteeringVelocity`.
+
 ## 0.162.0
 
 ### Physics and collision: resets, child zones, bounded grids, entity-level events

@@ -49,7 +49,7 @@ pub enum Neighborhood {
 /// same-value neighbors. This mirrors the dispatch [`TilemapSystem`] does internally.
 ///
 /// [`TilemapSystem`]: super::system::TilemapSystem
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AutotileMode {
     /// Single connecting terrain: bitmask → 0-based atlas display id.
     Single {
@@ -79,7 +79,7 @@ pub enum AutotileMode {
 /// ```
 ///
 /// [`TilemapSystem`]: super::system::TilemapSystem
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TilemapAutotile {
     /// Which neighborhood scheme to use.
     pub neighborhood: Neighborhood,
@@ -366,7 +366,7 @@ pub fn compute_tile_mask(
 
 /// One terrain's autotile mapping: tile value `terrain` (a non-zero cell value)
 /// maps each neighbor bitmask to an atlas display id.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TerrainRule {
     /// The tile value identifying this terrain (must be non-zero).
     pub terrain: u32,

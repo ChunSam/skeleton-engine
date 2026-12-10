@@ -203,7 +203,8 @@ fn reconstruct_path(came_from: &HashMap<IVec2, IVec2>, goal: IVec2) -> Vec<IVec2
 }
 
 /// A* pathfinding.
-/// Returns the path excluding the start and including the goal, or `None` if no path exists.
+/// Returns the path excluding the start and including the goal, or `None` if no path exists —
+/// including when the start or the goal is unwalkable or off the grid.
 ///
 /// The Manhattan heuristic is consistent on a 4-directional uniform grid, so a node's g
 /// value is optimal the first time it is popped. Skipping stale duplicate heap entries for
@@ -212,6 +213,12 @@ pub fn find_path(grid: &PathGrid, start: IVec2, goal: IVec2) -> Option<Vec<IVec2
     // goal is blocked — return None immediately. Checked before the start == goal
     // short-circuit so a blocked start==goal cell yields None, not Some([blocked]).
     if !grid.is_walkable(goal.x, goal.y) {
+        return None;
+    }
+    // Same for the start: a start inside a wall or off the map is not a place a path can leave
+    // from. Unchecked, a walled-in start returned a path "out", and an off-map start could path
+    // in through the edge cells.
+    if !grid.is_walkable(start.x, start.y) {
         return None;
     }
 
@@ -314,6 +321,12 @@ pub fn find_path_diagonal(grid: &PathGrid, start: IVec2, goal: IVec2) -> Option<
     if !grid.is_walkable(goal.x, goal.y) {
         return None;
     }
+    // Same for the start: a start inside a wall or off the map is not a place a path can leave
+    // from. Unchecked, a walled-in start returned a path "out", and an off-map start could path
+    // in through the edge cells.
+    if !grid.is_walkable(start.x, start.y) {
+        return None;
+    }
 
     // start == goal (and walkable) — single-cell vec matching find_path behaviour
     if start == goal {
@@ -386,6 +399,22 @@ pub fn find_path_diagonal(grid: &PathGrid, start: IVec2, goal: IVec2) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Group 6 backlog: a start inside a wall or off the map has no path, for both searches.
+    #[test]
+    fn unwalkable_or_off_map_start_has_no_path() {
+        let mut grid = PathGrid::new(5, 5);
+        grid.set_walkable(0, 0, false);
+        let goal = IVec2::new(4, 4);
+        for f in [find_path, find_path_diagonal] {
+            assert_eq!(f(&grid, IVec2::new(0, 0), goal), None, "start in a wall");
+            assert_eq!(f(&grid, IVec2::new(-1, 2), goal), None, "start off-map");
+            assert!(
+                f(&grid, IVec2::new(1, 0), goal).is_some(),
+                "walkable start still works"
+            );
+        }
+    }
 
     #[test]
     fn test_straight_path() {

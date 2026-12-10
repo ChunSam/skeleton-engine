@@ -56,6 +56,8 @@ mod ron_registry;
 pub mod save;
 pub mod serde_registry;
 pub mod sprite_trail;
+#[cfg(test)]
+mod test_util;
 pub mod trigger_zone;
 pub mod ysort;
 pub mod zone_effect;

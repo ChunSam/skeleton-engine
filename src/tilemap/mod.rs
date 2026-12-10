@@ -33,8 +33,16 @@ const SQRT_3: f32 = 1.732_050_8;
 
 // ─── Data types ───────────────────────────────────────────────────────────────
 
+/// Hands out [`Tilemap::generation`] stamps. Process-wide and strictly increasing, so two
+/// different `Tilemap` values (or one before and after an edit) never compare equal by stamp.
+fn next_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Texture atlas configuration for a tilemap.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TilemapAtlas {
     /// Texture file path.
     pub texture: String,
@@ -129,8 +137,10 @@ pub struct Tilemap {
     /// which derives a per-cell depth (`row + col`) for back-to-front sorting. Set via
     /// [`with_z`](Self::with_z).
     pub z: f32,
-    /// Monotonically increasing counter, bumped on every tile mutation.
-    /// [`TilemapSystem`] uses this to skip the diff pass when the map is unchanged.
+    /// Change stamp, taken from a process-wide counter on construction and on every tile
+    /// mutation. [`TilemapSystem`] uses this to skip the diff pass when the map is unchanged.
+    /// Process-wide (not per map) so a *replacement* `Tilemap` never shares a stamp with the one
+    /// it replaced — a per-map counter restarted at 0 and hid a same-size swapped-in level.
     pub(crate) generation: u64,
 }
 
@@ -143,7 +153,7 @@ impl Tilemap {
             origin,
             projection: TilemapProjection::Orthographic,
             z: -1.0,
-            generation: 0,
+            generation: next_generation(),
         }
     }
 
@@ -184,7 +194,7 @@ impl Tilemap {
             return false;
         }
         self.tiles[row][col] = value;
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = next_generation();
         true
     }
 
@@ -195,7 +205,7 @@ impl Tilemap {
     /// [`origin`](Self::origin) fields directly (e.g. replacing the whole grid). Without it the
     /// system's change-detection fast-path skips the rebuild and the change is not rendered.
     pub fn bump_generation(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = next_generation();
     }
 
     /// Returns the tile value at `(row, col)`, or `None` if out of bounds.
@@ -302,7 +312,13 @@ impl Tilemap {
     ///
     /// Inverse of [`cell_center_world`](Self::cell_center_world); honors [`projection`](Self::projection).
     pub fn cell_at_world(&self, world_pos: Vec2) -> Option<(usize, usize)> {
-        if self.tile_size <= 0.0 {
+        // A NaN/infinite size, position or origin has no cell — without this, `NaN < 0.0` is
+        // false and `NaN as usize` is 0, so NaN mapped to (0, 0).
+        let usable = self.tile_size.is_finite()
+            && self.tile_size > 0.0
+            && world_pos.is_finite()
+            && self.origin.is_finite();
+        if !usable {
             return None;
         }
         let (rows, cols) = self.dims();
@@ -367,7 +383,8 @@ impl Tilemap {
                 (row as usize, col as usize)
             }
         };
-        if row >= rows || col >= cols {
+        // `cols` is the *longest* row; a short (ragged) row has no cell past its own end.
+        if row >= rows || col >= cols || col >= self.tiles[row].len() {
             return None;
         }
         Some((row, col))
@@ -506,6 +523,25 @@ mod tests {
         // center of (1, 1) round-trip
         let center11 = tm.cell_center_world(1, 1);
         assert_eq!(tm.cell_at_world(center11), Some((1, 1)));
+    }
+
+    #[test]
+    fn cell_at_world_rejects_nan_and_ragged_row_ends() {
+        let tm = make_tilemap(vec![vec![1, 1, 1], vec![1]]);
+        assert_eq!(tm.cell_at_world(Vec2::new(f32::NAN, 5.0)), None, "NaN x");
+        assert_eq!(tm.cell_at_world(Vec2::new(5.0, f32::NAN)), None, "NaN y");
+        assert_eq!(tm.cell_at_world(Vec2::splat(f32::INFINITY)), None, "inf");
+        // Row 1 has only one cell; (1, 2) is past its end even though row 0 is 3 wide.
+        assert_eq!(tm.cell_at_world(Vec2::new(80.0, 40.0)), None, "ragged end");
+        assert_eq!(tm.cell_at_world(Vec2::new(10.0, 40.0)), Some((1, 0)));
+        assert_eq!(tm.cell_at_world(Vec2::new(80.0, 10.0)), Some((0, 2)));
+        let mut nan_size = make_tilemap(vec![vec![1]]);
+        nan_size.tile_size = f32::NAN;
+        assert_eq!(
+            nan_size.cell_at_world(Vec2::splat(5.0)),
+            None,
+            "NaN tile_size"
+        );
     }
 
     #[test]
