@@ -621,59 +621,11 @@ mod tests {
 
     // ── Group 5: degenerate cell / collider sizes must not hang ──────────────
 
-    /// Env var naming the test a child process should run for real (see [`bounded`]).
-    const HANG_CHILD_ENV: &str = "ENGINE_GRID_HANG_CHILD";
-
-    /// Runs the dangerous part of hang test `name` in a **child process** and fails if it does
-    /// not finish within 10 s, killing the child.
-    ///
-    /// The cases below are ~2^32–2^64-iteration, allocating loops when a guard is missing; with
-    /// the guards they take milliseconds. A thread cannot be stopped from outside, so a timed-out
-    /// thread would keep allocating while the rest of the suite runs. A process can be killed.
-    ///
-    /// In the parent this re-runs the current test binary with `--exact <this test>` and
-    /// [`HANG_CHILD_ENV`] set to `name`; in that child the same call runs `f` directly.
+    /// Runs hang test `name` in a killable child process with a 10 s limit — see
+    /// [`crate::test_util::bounded`]. The cases below are ~2^32–2^64-iteration, allocating loops
+    /// when a guard is missing; with the guards they take milliseconds.
     fn bounded(name: &str, f: impl FnOnce()) {
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-
-        if std::env::var(HANG_CHILD_ENV).as_deref() == Ok(name) {
-            f();
-            return;
-        }
-        let path = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &path, "--nocapture", "--test-threads=1"])
-            .env(HANG_CHILD_ENV, name)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn the hang-test child");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                use std::io::Read;
-                let (mut out, mut err) = (String::new(), String::new());
-                let _ = child.stdout.take().unwrap().read_to_string(&mut out);
-                let _ = child.stderr.take().unwrap().read_to_string(&mut err);
-                assert!(
-                    status.success(),
-                    "{name} failed in its child process:\n{err}"
-                );
-                // A wrong `--exact` path runs zero tests and still exits 0 — refuse that.
-                assert!(
-                    out.contains("test result: ok. 1 passed"),
-                    "{name}: the child did not run exactly this test:\n{out}"
-                );
-                return;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait(); // reap — no zombie, no leftover process
-                panic!("{name}: did not finish within 10 s — an unbounded cell loop is back (child killed)");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        crate::test_util::bounded(module_path!(), name, f)
     }
 
     /// An inverted AABB — negative half extents, e.g. `(1e30, -128)` — is ~2^32 cells wide and

@@ -51,7 +51,7 @@ use crate::renderer::uv::UvRect;
 ///
 /// `frames` are **atlas tile IDs** (0-based, as [`TilemapAtlas::uv_for`](super::TilemapAtlas::uv_for) accepts).
 /// Each frame is shown for `frame_time` seconds, then the sequence loops.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TileAnimation {
     /// Ordered list of atlas tile IDs to display, looping.
     pub frames: Vec<u32>,
@@ -114,7 +114,7 @@ impl TileAnimation {
 /// look (neighbouring animated cells start slightly out of phase so they don't sync-flash).
 pub const DEFAULT_TILE_ANIM_STAGGER: f32 = 0.37;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TileAnimationSet {
     anims: HashMap<u32, TileAnimation>,
     /// Per-cell phase-stagger factor: each animated cell starts at phase
@@ -123,6 +123,20 @@ pub struct TileAnimationSet {
     /// cell of a tile value animate in lockstep (a synchronized pulse). Default
     /// [`DEFAULT_TILE_ANIM_STAGGER`] (`0.37`) reproduces the previous hardcoded behaviour.
     pub stagger: f32,
+}
+
+impl TileAnimationSet {
+    /// Equality with floats compared by bit pattern — the derived `PartialEq` says a NaN
+    /// `stagger`/`frame_time` differs from itself. Used by `TilemapSystem` change detection.
+    pub(crate) fn same_bits(&self, other: &Self) -> bool {
+        self.stagger.to_bits() == other.stagger.to_bits()
+            && self.anims.len() == other.anims.len()
+            && self.anims.iter().all(|(k, a)| {
+                other.anims.get(k).is_some_and(|b| {
+                    a.frames == b.frames && a.frame_time.to_bits() == b.frame_time.to_bits()
+                })
+            })
+    }
 }
 
 impl Default for TileAnimationSet {
@@ -276,7 +290,10 @@ impl System for AnimatedTileSystem {
         for entity in animated {
             // Advance the clock.
             if let Some(cell) = world.get_mut::<AnimatedTileCell>(entity) {
-                cell.elapsed += dt;
+                // Wrap into one cycle: an ever-growing f32 loses `dt` to rounding once its ulp
+                // passes 2·dt (~2.4 days at 60 Hz from 2^17 s on) and the animation freezes.
+                let total = cell.frame_time.max(f32::EPSILON) * cell.frame_uvs.len().max(1) as f32;
+                cell.elapsed = (cell.elapsed + dt) % total;
                 let frame = cell.current_frame();
                 let uv = cell.frame_uvs.get(frame).copied();
                 if let (Some(uv_rect), Some(uv_comp)) = (uv, world.get_mut::<UvRect>(entity)) {
@@ -296,6 +313,32 @@ impl System for AnimatedTileSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Group 6: from a long-running clock the animation must still advance (it froze once
+    /// `elapsed += dt` rounded away).
+    #[test]
+    fn animation_keeps_advancing_after_a_long_run() {
+        let mut world = World::new();
+        let e = world.spawn();
+        let uvs: Vec<UvRect> = (0..4)
+            .map(|i| UvRect::new(i as f32 * 0.25, 0.0, 0.25, 1.0))
+            .collect();
+        let mut cell = AnimatedTileCell::new(uvs, 0.25, 0.0);
+        cell.elapsed = 1.0e6; // ~11.6 days of uptime: f32 ulp is 0.0625 here
+        world.add_component(e, cell);
+        world.add_component(e, UvRect::FULL);
+        let mut sys = AnimatedTileSystem::new();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..120 {
+            sys.run(&mut world, 1.0 / 60.0);
+            seen.insert(world.get::<AnimatedTileCell>(e).unwrap().current_frame());
+        }
+        assert_eq!(
+            seen.len(),
+            4,
+            "2 s at 0.25 s/frame must visit all 4 frames, saw {seen:?}"
+        );
+    }
 
     // ── TileAnimation::frame_at ───────────────────────────────────────────────
 

@@ -105,7 +105,8 @@ impl Room {
 #[derive(Clone, Debug)]
 pub struct DungeonParams {
     /// A partition smaller than `2 × min_leaf` in a dimension is never split along it — the floor on
-    /// room size + surrounding wall.
+    /// room size + surrounding wall. Treated as at least `1`: a non-positive value would let a
+    /// partition split off an empty half at every level, down to `max_depth`.
     pub min_leaf: i32,
     /// A partition larger than this (in either dimension) is *always* split, for variety.
     pub max_leaf: i32,
@@ -315,6 +316,14 @@ pub fn generate_bsp_dungeon(
     if map.width < 3 || map.height < 3 {
         return map;
     }
+    // `min_leaf <= 0` makes every partition splittable (into a 0-wide half, forever), so the
+    // recursion ran to `max_depth` on every branch: 2^max_depth leaves. With `min_leaf >= 1`
+    // each split strictly shrinks a partition, so the tree has at most one leaf per interior
+    // cell whatever `max_depth` says.
+    let params = &DungeonParams {
+        min_leaf: params.min_leaf.max(1),
+        ..params.clone()
+    };
     let mut rng = Rng::new(seed);
     let (iw, ih) = (map.width - 2, map.height - 2);
     bsp_build(&mut map, &mut rng, 1, 1, iw, ih, 0, params);
@@ -703,6 +712,27 @@ fn braid_dead_ends(map: &mut DungeonMap, rng: &mut Rng, chance: f32, jw: i32, jh
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    /// Runs hang test `name` in a killable child process — see [`crate::test_util::bounded`].
+    fn bounded(name: &str, f: impl FnOnce()) {
+        crate::test_util::bounded(module_path!(), name, f)
+    }
+
+    /// Group 6 backlog: `min_leaf <= 0` with a large `max_depth` built 2^max_depth leaves.
+    #[test]
+    fn non_positive_min_leaf_does_not_explode() {
+        bounded("non_positive_min_leaf_does_not_explode", || {
+            for min_leaf in [0, -5] {
+                let params = DungeonParams {
+                    min_leaf,
+                    max_depth: 64,
+                    ..DungeonParams::default()
+                };
+                let map = generate_bsp_dungeon(48, 32, 7, &params);
+                assert_eq!((map.width, map.height), (48, 32));
+            }
+        });
+    }
 
     fn default_map(seed: u64) -> DungeonMap {
         generate_bsp_dungeon(48, 32, seed, &DungeonParams::default())

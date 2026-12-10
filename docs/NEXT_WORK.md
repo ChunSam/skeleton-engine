@@ -237,7 +237,8 @@ which also closes group 2's `hierarchy::attach` cycle row (the two overlapped). 
 15 closed in v0.160.1**, which also closes group 4's egui key-release row (the other overlap).
 **Group 3's 6 fix-now rows and 4 of its 6 backlog rows closed in v0.161.0; group 4's other 4
 fix-now rows and 6 of its 10 backlog rows in v0.161.1; group 5's 3 fix-now rows and 4 of
-its 10 backlog rows in v0.162.0 (a fifth did not reproduce).**
+its 10 backlog rows in v0.162.0 (a fifth did not reproduce); group 6's 2 fix-now rows and 8 of
+its 12 backlog rows in v0.163.0 (two more pinned as-is).**
 
 **The 2026-09-11 audio review closed in v0.159.5, all 9 rows**, including the measured crossfade
 fix; the later channel-transition analysis finding is fixed too. The editor continuation
@@ -540,7 +541,7 @@ the order.
 | **(UNMEASURED)** Trigger zones build several `Vec`s per zone per frame, single-cell queries clone the cell list, and `contains` makes membership O(n²) per zone. | `src/trigger_zone.rs:179-212`, `src/collision/grid.rs:184-188` | `tests/per_frame_alloc.rs`-style test |
 | **(UNMEASURED)** Erasing tiles rebuilds the whole `query_pipeline` per erased cell — a large erase costs cells × colliders. | `tile_collider.rs:170-177`, `body_factory.rs:284` | Timing test |
 
-### Open — the 2026-12-08 map/pathing review (group 6)
+### Fix-now closed in v0.163.0 — the 2026-12-08 map/pathing review (group 6)
 
 Group 6 of the same plan: **9 files / 5,753 lines** (`src/tilemap/*`, `mapgen.rs`,
 `pathfinding.rs`, `fov.rs`, `steering.rs`), read in full with inline tests by the same read-only
@@ -552,28 +553,35 @@ session — marked *(re-read)*. Found sound by derivation: hex (pointy/flat) wor
 `axial_round`, isometric per-axis rounding, hex autotile neighbour offsets, diagonal A* heuristic
 admissibility, BSP/cave/maze connectivity guarantees, and `Seek`/`Flee` zero-vector handling.
 
-**Fix now — wrong behaviour (2)**
+**Fix now — wrong behaviour (2) — both closed in v0.163.0**, plus eight of the twelve backlog rows;
+two more were investigated and pinned without a behaviour change. Each fix has a unit test seen to
+fail with the fix reverted; the two hang-shaped repros run in a child process a 10 s deadline kills
+(`src/test_util.rs`, moved there from the group-5 grid tests). Two Codex passes (4 findings, then
+none) added: a scene reset dropping cached tile views *without* despawning their ids (a reused id
+could delete the player), a shortened row with unchanged dims, NaN animation settings rebuilding
+every frame, and an off-map FOV origin seeing nothing. ⚠️ Behaviour changes callers can notice:
+pathfinding from a wall/off-map start is `None`; Seek/Arrive stop on the target.
 
 | Item | Where | What settles it |
 |---|---|---|
-| *(re-read)* **`bump_generation` after an `origin`/`tile_size` change does not rebuild.** When no cell value changed, the system hits `continue` before repositioning and without updating `cached_generation` — against the doc's promise (`mod.rs:191-196`). Tiles stay put, and since the generation never matches again, every later frame clones the whole grid twice (`system.rs:194-202, 324`). `projection` and `z` changes the same. The games only use `set_tile`, so none hits it. | `src/tilemap/system.rs:341-343` | Unit test: run, change `origin`, `bump_generation`, run — tile `Transform`s moved |
-| *(re-read)* **FOV radius is unbounded.** `radius * radius` overflows `i32` from 46,341 (debug panic), and the scan runs to `radius` regardless of map size, so a large radius on a 5×5 map effectively hangs. | `src/fov.rs:270-271` | Unit test: `FovMap::new(5,5).compute(IVec2::ZERO, 50_000)` returns. Hang-shaped — bound the repro first (gotcha 1) |
+| ~~*(re-read)* **`bump_generation` after an `origin`/`tile_size` change does not rebuild.** When no cell value changed, the system hits `continue` before repositioning and without updating `cached_generation` — against the doc's promise (`mod.rs:191-196`). Tiles stay put, and since the generation never matches again, every later frame clones the whole grid twice (`system.rs:194-202, 324`). `projection` and `z` changes the same. The games only use `set_tile`, so none hits it.~~ **DONE v0.163.0** — layout inputs stored and compared. Tests `origin_change_with_bump_generation_moves_tiles`, `bare_bump_generation_records_the_stamp` | `src/tilemap/system.rs:341-343` | Unit test: run, change `origin`, `bump_generation`, run — tile `Transform`s moved |
+| ~~*(re-read)* **FOV radius is unbounded.** `radius * radius` overflows `i32` from 46,341 (debug panic), and the scan runs to `radius` regardless of map size, so a large radius on a 5×5 map effectively hangs.~~ **DONE v0.163.0** — depth clamped to the map, radius² in `i64`. Test `huge_radius_on_small_map_returns` (child process) | `src/fov.rs:270-271` | Unit test: `FovMap::new(5,5).compute(IVec2::ZERO, 50_000)` returns. Hang-shaped — bound the repro first (gotcha 1) |
 
-**Backlog (12)**
+**Backlog (12) — eight closed in v0.163.0, two pinned as-is; open: A\* search bound, tile-animation per-frame `Vec` (both unmeasured)**
 
 | Item | Where | What settles it |
 |---|---|---|
-| **Change detection is generation + size only.** Replacing the `Tilemap` component with a same-size new one (generation 0) keeps the old level on screen; changing only `TilemapAutotile` or `TileAnimationSet` is not picked up either. | `src/tilemap/system.rs:187-191` | Unit test |
-| **Tile animation `elapsed` is an ever-growing `f32`**; after ~2¹⁷ s (~36 h) `+= dt` rounds away and animation stalls. | `src/tilemap/animation.rs:280` | Unit test from `elapsed = 2e5` |
-| **`world_to_tile` maps NaN to `Some((0,0))`** (`NaN < 0.0` is false, `NaN as usize` is 0), and returns `Some` past the end of short ragged rows. | `src/tilemap/mod.rs:311-318` | Unit test |
-| **A\* does not check the start cell** — from inside a wall it returns a path out; from off-map it can path in via edge cells. | `src/pathfinding.rs:211-221, 311-321` | Unit test |
+| ~~**Change detection is generation + size only.** Replacing the `Tilemap` component with a same-size new one (generation 0) keeps the old level on screen; changing only `TilemapAutotile` or `TileAnimationSet` is not picked up either.~~ **DONE v0.163.0** — process-wide generation counter; autotile/animation set compared (floats by bits); row-shape change rebuilds; world swap drops views. Tests `replaced_same_size_tilemap_is_rebuilt`, `autotile_and_animation_set_changes_are_picked_up`, `shrunk_row_with_same_dims_removes_its_tail`, `nan_animation_settings_do_not_rebuild_every_frame`, `world_swap_forgets_old_views_without_despawning` | `src/tilemap/system.rs:187-191` | Unit test |
+| ~~**Tile animation `elapsed` is an ever-growing `f32`**; after ~2¹⁷ s (~36 h) `+= dt` rounds away and animation stalls.~~ **DONE v0.163.0** — wrapped within one cycle. Test `animation_keeps_advancing_after_a_long_run` | `src/tilemap/animation.rs:280` | Unit test from `elapsed = 2e5` |
+| ~~**`world_to_tile` maps NaN to `Some((0,0))`** (`NaN < 0.0` is false, `NaN as usize` is 0), and returns `Some` past the end of short ragged rows.~~ **DONE v0.163.0** — the function is `cell_at_world`; non-finite → `None`, row length checked. Test `cell_at_world_rejects_nan_and_ragged_row_ends` | `src/tilemap/mod.rs:311-318` | Unit test |
+| ~~**A\* does not check the start cell** — from inside a wall it returns a path out; from off-map it can path in via edge cells.~~ **DONE v0.163.0** — start checked like the goal. Test `unwalkable_or_off_map_start_has_no_path` | `src/pathfinding.rs:211-221, 311-321` | Unit test |
 | **(UNMEASURED)** **A\* has no search bound**: an unreachable but walkable goal floods the whole connected region into a `HashMap` — per enemy, per frame. | `src/pathfinding.rs:233-266` | Unit test on expanded-node count; time needs measuring |
-| **(UNCHECKED)** Recursive shadowcasting is known to leak light through diagonal wall gaps, while `find_path_diagonal` forbids corner cutting — sight and movement disagree. | `src/fov.rs:282-306` | Unit test: walls at (1,0) and (0,1), is (1,1) beyond visible? |
-| **FOV treats off-map cells as transparent**, so an off-map observer sees in across the edge. | `src/fov.rs:169-171` | Unit test |
-| **`DungeonParams` are not validated**: `min_leaf <= 0` with a large `max_depth` always splits, 2^depth leaves. | `src/mapgen.rs:338-344` | Unit test, hang-shaped — bound it first |
-| **`Arrive` with `stop_radius < 0` at distance 0 normalises a zero vector** → NaN position forever. | `src/steering.rs:259-271` | Unit test |
-| **Seek/Arrive do not clamp a step larger than the remaining distance** — `survivor_game` chasers jitter on top of the player; `Arrive` overshoots at large dt. | `src/steering.rs:194-199, 259-268` | Eyes, or a unit test |
-| **Removing a behaviour leaves `SteeringVelocity` applied** — the entity slides on forever. Undocumented whether intended. | `src/steering.rs:327-341` | Unit test |
+| ~~**(UNCHECKED)** Recursive shadowcasting is known to leak light through diagonal wall gaps, while `find_path_diagonal` forbids corner cutting — sight and movement disagree.~~ **CONFIRMED, NOT CHANGED v0.163.0** — walls at (1,0),(0,1): (3,3) visible, no diagonal path. Pinned by `diagonal_wall_gap_leaks_sight_but_not_movement`; a policy decision, not a bug fix | `src/fov.rs:282-306` | Unit test: walls at (1,0) and (0,1), is (1,1) beyond visible? |
+| ~~**FOV treats off-map cells as transparent**, so an off-map observer sees in across the edge.~~ **DONE v0.163.0** — off-map blocks light; an off-map origin sees nothing. Tests `off_map_observer_sees_nothing_in_the_map`, `edge_observer_still_sees_the_open_map` | `src/fov.rs:169-171` | Unit test |
+| ~~**`DungeonParams` are not validated**: `min_leaf <= 0` with a large `max_depth` always splits, 2^depth leaves.~~ **DONE v0.163.0** — `min_leaf` treated as ≥ 1. Test `non_positive_min_leaf_does_not_explode` (child process) | `src/mapgen.rs:338-344` | Unit test, hang-shaped — bound it first |
+| ~~**`Arrive` with `stop_radius < 0` at distance 0 normalises a zero vector** → NaN position forever.~~ **DONE v0.163.0** — zero velocity at distance ≤ 1e-6. Test `arrive_negative_stop_radius_on_target_stays_finite` | `src/steering.rs:259-271` | Unit test |
+| ~~**Seek/Arrive do not clamp a step larger than the remaining distance** — `survivor_game` chasers jitter on top of the player; `Arrive` overshoots at large dt.~~ **DONE v0.163.0** — `capped_speed`. Test `seek_and_arrive_do_not_overshoot_the_target` | `src/steering.rs:194-199, 259-268` | Eyes, or a unit test |
+| ~~**Removing a behaviour leaves `SteeringVelocity` applied** — the entity slides on forever. Undocumented whether intended.~~ **INTENDED v0.163.0** — `stop_steering()` zeroes it explicitly; documented on `SteeringVelocity`, pinned by `removing_a_behaviour_keeps_the_last_velocity` | `src/steering.rs:327-341` | Unit test |
 | **(UNMEASURED)** Tile animation builds a new `Vec` every frame. | `src/tilemap/animation.rs:273` | `tests/per_frame_alloc.rs` |
 
 ### Open — the 2026-12-08 game-logic review (group 7)

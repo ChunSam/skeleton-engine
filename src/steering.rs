@@ -36,6 +36,11 @@ use crate::System;
 ///
 /// `SteeringSystem` evaluates each steering behavior component (Seek/Flee/Arrive/Wander),
 /// updates this field, and finally applies it to `Transform.position`.
+///
+/// The apply step moves **every** entity with a `SteeringVelocity`, behaviour or not, so the
+/// last velocity persists: **removing a behaviour component does not stop the entity** — it keeps
+/// sliding at its last velocity. To stop, also zero `velocity` (or remove this component), as the
+/// script `stop_steering()` call does.
 #[derive(Debug, Clone, Default)]
 pub struct SteeringVelocity {
     pub velocity: Vec2,
@@ -147,6 +152,17 @@ impl Wander {
 
 // ─── SteeringSystem ───────────────────────────────────────────────────────────
 
+/// `speed`, lowered so one `dt` step covers at most `dist` — a step longer than the remaining
+/// distance would overshoot the target and come back next frame (a Seek chaser jittered on top of
+/// its target; Arrive overshot at large `dt`). A non-positive `dt` moves nothing, so no cap.
+fn capped_speed(speed: f32, dist: f32, dt: f32) -> f32 {
+    if dt > 0.0 {
+        speed.min(dist / dt)
+    } else {
+        speed
+    }
+}
+
 /// System that evaluates steering behavior components every frame and moves `Transform`.
 ///
 /// Evaluation order is **Seek → Flee → Arrive → Wander**. When an entity has
@@ -193,7 +209,7 @@ impl System for SteeringSystem {
 
                 let dir = target - pos;
                 let velocity = if dir.length_squared() > 1e-6 {
-                    dir.normalize() * max_speed
+                    dir.normalize() * capped_speed(max_speed, dir.length(), dt)
                 } else {
                     Vec2::ZERO
                 };
@@ -258,16 +274,16 @@ impl System for SteeringSystem {
 
                 let dir = target - pos;
                 let dist = dir.length();
-                let velocity = if dist <= stop_radius {
+                // The `1e-6` floor comes first: with a negative `stop_radius` an entity sitting on
+                // its target used to reach the slow branch and normalise a zero vector (NaN).
+                let velocity = if dist <= stop_radius || dist <= 1e-6 {
                     Vec2::ZERO
                 } else if dist <= slow_radius {
                     // Linear deceleration
                     let ratio = (dist - stop_radius) / (slow_radius - stop_radius);
-                    dir.normalize() * max_speed * ratio
-                } else if dist > 1e-6 {
-                    dir.normalize() * max_speed
+                    dir.normalize() * capped_speed(max_speed * ratio, dist, dt)
                 } else {
-                    Vec2::ZERO
+                    dir.normalize() * capped_speed(max_speed, dist, dt)
                 };
 
                 if let Some(sv) = world.get_mut::<SteeringVelocity>(entity) {
@@ -369,6 +385,103 @@ mod tests {
             },
         );
         (world, e)
+    }
+
+    fn pos_of(world: &World, e: Entity) -> Vec2 {
+        world.get::<Transform>(e).unwrap().position
+    }
+
+    /// Pins the documented behaviour on [`SteeringVelocity`]: removing the behaviour leaves the
+    /// last velocity applied; zeroing it stops the entity.
+    #[test]
+    fn removing_a_behaviour_keeps_the_last_velocity() {
+        let (mut world, e) = make_world_with_transform(Vec2::ZERO);
+        world.add_component(e, SteeringVelocity::default());
+        world.add_component(
+            e,
+            Seek {
+                target: Vec2::new(100.0, 0.0),
+                max_speed: 10.0,
+            },
+        );
+        let mut sys = SteeringSystem::default();
+        sys.run(&mut world, 1.0);
+        world.remove_component::<Seek>(e);
+        sys.run(&mut world, 1.0);
+        assert_eq!(pos_of(&world, e), Vec2::new(20.0, 0.0), "still sliding");
+        world.get_mut::<SteeringVelocity>(e).unwrap().velocity = Vec2::ZERO;
+        sys.run(&mut world, 1.0);
+        assert_eq!(pos_of(&world, e), Vec2::new(20.0, 0.0), "stopped");
+    }
+
+    /// Group 6 backlog: `Arrive` with a negative `stop_radius` sitting on its target normalised a
+    /// zero vector — NaN position from then on.
+    #[test]
+    fn arrive_negative_stop_radius_on_target_stays_finite() {
+        let (mut world, e) = make_world_with_transform(Vec2::new(3.0, 4.0));
+        world.add_component(e, SteeringVelocity::default());
+        world.add_component(
+            e,
+            Arrive {
+                target: Vec2::new(3.0, 4.0),
+                max_speed: 100.0,
+                slow_radius: 10.0,
+                stop_radius: -1.0,
+            },
+        );
+        let mut sys = SteeringSystem::default();
+        for _ in 0..3 {
+            sys.run(&mut world, 0.016);
+        }
+        assert_eq!(pos_of(&world, e), Vec2::new(3.0, 4.0));
+    }
+
+    /// Group 6 backlog: a step longer than the remaining distance must land on the target, not
+    /// overshoot it (Seek chasers jittered on top of the player; Arrive overshot at large dt).
+    #[test]
+    fn seek_and_arrive_do_not_overshoot_the_target() {
+        let target = Vec2::new(1.0, 0.0);
+        let (mut world, e) = make_world_with_transform(Vec2::ZERO);
+        world.add_component(e, SteeringVelocity::default());
+        world.add_component(
+            e,
+            Seek {
+                target,
+                max_speed: 100.0,
+            },
+        );
+        let mut sys = SteeringSystem::default();
+        sys.run(&mut world, 0.1); // a 10-unit step toward a target 1 unit away
+        assert!(
+            (pos_of(&world, e) - target).length() < 1e-5,
+            "seek: {:?}",
+            pos_of(&world, e)
+        );
+        sys.run(&mut world, 0.1);
+        assert!(
+            (pos_of(&world, e) - target).length() < 1e-5,
+            "seek stays: {:?}",
+            pos_of(&world, e)
+        );
+
+        let target = Vec2::new(5.0, 0.0);
+        let (mut world, e) = make_world_with_transform(Vec2::ZERO);
+        world.add_component(e, SteeringVelocity::default());
+        world.add_component(
+            e,
+            Arrive {
+                target,
+                max_speed: 100.0,
+                slow_radius: 1.0,
+                stop_radius: 0.0,
+            },
+        );
+        sys.run(&mut world, 0.1);
+        assert!(
+            (pos_of(&world, e) - target).length() < 1e-5,
+            "arrive: {:?}",
+            pos_of(&world, e)
+        );
     }
 
     #[test]
