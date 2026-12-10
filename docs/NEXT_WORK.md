@@ -235,6 +235,7 @@ physics/collision 3/10, 6 map/pathing 2/12, 7 game logic 3/12, 8 animation 2/11,
 leftovers 3/9 — **51 fix-now, 80 backlog, all read-derived.** The read phase is complete. **Group 1's 11 fix-now rows closed in v0.160.0**,
 which also closes group 2's `hierarchy::attach` cycle row (the two overlapped). **Group 2's other
 15 closed in v0.160.1**, which also closes group 4's egui key-release row (the other overlap).
+**Group 3's 6 fix-now rows and 4 of its 6 backlog rows closed in v0.161.0.**
 
 **The 2026-09-11 audio review closed in v0.159.5, all 9 rows**, including the measured crossfade
 fix; the later channel-transition analysis finding is fixed too. The editor continuation
@@ -403,7 +404,7 @@ rebuild per device — documented on `RenderPlugin`, not enforced.
 | **(UNMEASURED)** `step_headless` never drains frame draw queues; long offline runs accumulate stale commands. | `src/app/schedule.rs:175` | Unit test on queue lengths after repeated steps |
 | **GPU particles advance on unscaled `last_dt`**, so they keep moving under `TimeScale(0)` or editor pause. Freeze semantics need deciding first. | `src/app/render/frame.rs:549` | GPU job comparing particle state across paused frames |
 
-### Open — the 2026-12-08 network review (group 3)
+### Fix-now closed in v0.161.0 — the 2026-12-08 network review (group 3)
 
 Group 3 of the same plan: **8 files / 1,641 lines** (`src/network.rs` + `src/network/*`), read in
 full with inline tests by one read-only Claude pass (Opus 5.5, low effort, plan mode), plus the
@@ -413,26 +414,35 @@ full with inline tests by one read-only Claude pass (Opus 5.5, low effort, plan 
 second session and hold as written — marked *(re-read)*. No defect was found in
 `remote_entities.rs`, `event.rs`, or the shared `push_bounded` queue itself.
 
-**Fix now — wrong behaviour (6)**
+**Fix now — wrong behaviour (6) — all closed in v0.161.0**, plus four of the six backlog rows.
+Each code fix has a regression test that was seen to fail with the fix reverted (eight native
+unit tests, two browser sabotages). A Codex review pass added the per-read handshake deadline
+(`a_dripping_handshake_still_times_out`), the bounded close after a refusal, a race-free send
+test, and the second socket's close in the browser check. The snapshot row was decided **replace-on-equal**.
+⚠️ The size cap now **closes the connection** on both targets — tungstenite cannot skip a frame
+it refused, and the web client follows the same policy so a game sees one behaviour.
+⚠️ Not observable from a test: that the web client no longer *copies* an oversized payload
+before refusing it (text within the UTF-16 precheck is still copied, at most 3× the limit). The smoke proves the refusal and the close; the copy order is read-verified.
+Native name resolution is still unbounded (std offers no timeout for it).
 
 | Item | Where | What settles it |
 |---|---|---|
-| *(re-read)* **Native connect has no timeout.** `tungstenite::connect` blocks; `read_timeout` is set only after the handshake. A server that accepts TCP and never answers hangs the thread forever — `disconnect()` and `Drop` cannot end it, no event ever arrives, and each reconnect leaks another stuck thread. | `src/network/native.rs:46` | Unit test: a `TcpListener` that accepts and stays silent must yield `Error`/`Disconnected` within a bound. Hang-shaped — bound the repro first (gotcha 1) |
-| *(re-read)* **A send failure ends the thread silently.** It sets `connected = false` and returns with no `Error` or `Disconnected`, so `netplay_game` (which drops its world only on `Disconnected`) freezes on "Connected". | `src/network/native.rs:97-112` | Unit test: server closes at once, client keeps sending — `Disconnected` must arrive |
-| *(re-read)* **A full receive queue drops lifecycle events too.** `push_bounded` treats `Connected`/`Disconnected`/`Error` like any message: over 1,024 events in a frame followed by a close, and `Disconnected` is only counted, never delivered. Both platforms. | `src/network.rs:80-95`, `src/network/native.rs:189-202` | Unit test: fill the queue, push `Disconnected`, it must survive the drain |
-| *(re-read)* **`SnapshotBuffer::push` keeps the old value on a duplicate stamp.** The doc says so deliberately, but `netplay_game` stamps with its frame clock (`netplay_game.rs:396`), so two `Snap`s in one frame discard the newer position. `snapshot_buffer_ignores_out_of_order_stamps` pins the current behaviour. **Decide: replace-on-equal, or stamp differently in the game.** | `src/network/snapshot.rs:71-74` | Unit test: `push(1.0,a); push(1.0,b)` then `sample` returns `b` |
-| **`max_message_bytes` is checked after the whole message is received.** tungstenite runs with its defaults (64 MiB message, 16 MiB frame), so the 64 KiB limit does not bound allocation. **(UNMEASURED)** | `src/network/native.rs:46, 135` | Unit test with `connect_with_config` + `WebSocketConfig`: an oversized frame is refused |
-| **wasm copies the whole payload into linear memory before the size check** (`as_string()`, `Uint8Array::to_vec()`), and the browser has no receive cap — one 1 GB message can abort the page. Check `byteLength` / string length first. | `src/network/wasm_impl.rs:106, 124-126` | Browser job: large-message smoke in `wasm-smokes` |
+| ~~*(re-read)* **Native connect has no timeout.** `tungstenite::connect` blocks; `read_timeout` is set only after the handshake. A server that accepts TCP and never answers hangs the thread forever — `disconnect()` and `Drop` cannot end it, no event ever arrives, and each reconnect leaks another stuck thread.~~ **DONE v0.161.0** — TCP connect + handshake share `NetworkConfig::connect_timeout` (default 10 s), re-armed per read/write; tests `a_silent_server_times_the_connect_out`, `a_dripping_handshake_still_times_out` | `src/network/native.rs:46` | Unit test: a `TcpListener` that accepts and stays silent must yield `Error`/`Disconnected` within a bound. Hang-shaped — bound the repro first (gotcha 1) |
+| ~~*(re-read)* **A send failure ends the thread silently.** It sets `connected = false` and returns with no `Error` or `Disconnected`, so `netplay_game` (which drops its world only on `Disconnected`) freezes on "Connected".~~ **DONE v0.161.0** — a send or read failure on an open connection goes through `report_failure` (`Error` + `Disconnected`); a refused connect still sends only `Error` and a peer close only `Disconnected`, as before; test `a_send_failure_reports_disconnected` makes the write fail while the read path cannot run | `src/network/native.rs:97-112` | Unit test: server closes at once, client keeps sending — `Disconnected` must arrive |
+| ~~*(re-read)* **A full receive queue drops lifecycle events too.** `push_bounded` treats `Connected`/`Disconnected`/`Error` like any message: over 1,024 events in a frame followed by a close, and `Disconnected` is only counted, never delivered. Both platforms.~~ **DONE v0.161.0** — lifecycle events bypass the cap and are never displaced by the marker; `policy_tests::lifecycle_events_survive_a_full_queue_on_both_targets`. The old `receive_queue_reports_full_when_capacity_reached` pinned the bug (marker displacing `Connected`) and was corrected | `src/network.rs:80-95`, `src/network/native.rs:189-202` | Unit test: fill the queue, push `Disconnected`, it must survive the drain |
+| ~~*(re-read)* **`SnapshotBuffer::push` keeps the old value on a duplicate stamp.** The doc says so deliberately, but `netplay_game` stamps with its frame clock (`netplay_game.rs:396`), so two `Snap`s in one frame discard the newer position. `snapshot_buffer_ignores_out_of_order_stamps` pins the current behaviour. **Decide: replace-on-equal, or stamp differently in the game.**~~ **DONE v0.161.0** — replace-on-equal; test `snapshot_buffer_a_duplicate_stamp_replaces_the_value` | `src/network/snapshot.rs:71-74` | Unit test: `push(1.0,a); push(1.0,b)` then `sample` returns `b` |
+| ~~**`max_message_bytes` is checked after the whole message is received.** tungstenite runs with its defaults (64 MiB message, 16 MiB frame), so the 64 KiB limit does not bound allocation. **(UNMEASURED)**~~ **DONE v0.161.0** — `WebSocketConfig` caps message and frame at `max_message_bytes`; test `an_oversized_message_is_refused_from_its_header` sends an 8 MiB header with no payload | `src/network/native.rs:46, 135` | Unit test with `connect_with_config` + `WebSocketConfig`: an oversized frame is refused |
+| ~~**wasm copies the whole payload into linear memory before the size check** (`as_string()`, `Uint8Array::to_vec()`), and the browser has no receive cap — one 1 GB message can abort the page. Check `byteLength` / string length first.~~ **DONE v0.161.0** — `JsString::length` / `ArrayBuffer::byte_length` checked before the copy, then the socket closes; `wasm_failpaths` check 3 (1 MiB text and binary vs a 4 KiB limit, each socket must close) | `src/network/wasm_impl.rs:106, 124-126` | Browser job: large-message smoke in `wasm-smokes` |
 
-**Backlog (6)**
+**Backlog (6) — four closed in v0.161.0; open: wasm `Drop` event order, `poll()` allocation**
 
 | Item | Where | What settles it |
 |---|---|---|
-| **wasm `try_send_*` reports success on a `CLOSING`/`CLOSED` socket** (the browser drops it silently per spec); native returns `false` after the thread ends. cfg drift. | `src/network/wasm_impl.rs:242, 266` | Browser job |
-| **A dead thread is logged as "send queue full"**, misnaming the cause (log only). | `src/network/native.rs:218, 229` | Unit test on `try_send` after the thread ends |
-| **`disconnect()` while `CONNECTING` (wasm) drops the `pending` queue with no signal**, so a lost join message is invisible. | `src/network/wasm_impl.rs:269-273` | Browser job |
+| ~~**wasm `try_send_*` reports success on a `CLOSING`/`CLOSED` socket** (the browser drops it silently per spec); native returns `false` after the thread ends. cfg drift.~~ **DONE v0.161.0** — returns `false` unless `OPEN`; check 3 sends on the closed socket | `src/network/wasm_impl.rs:242, 266` | Browser job |
+| ~~**A dead thread is logged as "send queue full"**, misnaming the cause (log only).~~ **DONE v0.161.0** — logs "connection closed" for a disconnected channel (log text only, no test) | `src/network/native.rs:218, 229` | Unit test on `try_send` after the thread ends |
+| ~~**`disconnect()` while `CONNECTING` (wasm) drops the `pending` queue with no signal**, so a lost join message is invisible.~~ **DONE v0.161.0** — logs how many queued messages were dropped (log only, no browser test) | `src/network/wasm_impl.rs:269-273` | Browser job |
 | **wasm `Drop` sends no `Disconnected`**; native does, though nobody can receive it. Documented, but event order on reconnect differs by platform. | `src/network/wasm_impl.rs:302-313` | Read against the doc, or a browser job |
-| **A NaN stamp passes `t <= back.t`** and breaks ordering (no hang). Not reachable with the example's clock. | `src/network/snapshot.rs:71` | Unit test |
+| ~~**A NaN stamp passes `t <= back.t`** and breaks ordering (no hang). Not reachable with the example's clock.~~ **DONE v0.161.0** — non-finite stamps are ignored; test `snapshot_buffer_ignores_a_non_finite_stamp` | `src/network/snapshot.rs:71` | Unit test |
 | **(UNMEASURED)** `poll()` builds a new `Vec` via `drain(..).collect()` on frames with events. | `src/network/system.rs:33`, `native.rs:276` | Allocation-counting test (`alloc-measure`) |
 
 ### Open — the 2026-12-08 input review (group 4)

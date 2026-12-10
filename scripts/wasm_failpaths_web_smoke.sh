@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Browser checks for asset-fetch and pre-open WebSocket failure paths.
 #
-# Runs the `wasm_failpaths` harness in headless Chrome against a native echo server and asserts two
+# Runs the `wasm_failpaths` harness in headless Chrome against a native echo server and asserts three
 # things that are supposed to go wrong go wrong *visibly*:
 #   1. a 404 asset fetch reaches `asset_failures()` — not just the handle's own load state
 #   2. a `send_text` issued while the socket is still CONNECTING survives and is echoed back
+#   3. a 1 MiB text and a 1 MiB binary message against a 4 KiB `max_message_bytes` are each
+#      refused (`MessageTooLarge`) and close their socket, and a send on the closed socket
+#      reports failure (v0.161.0)
 # The page writes its verdict into `document.title` (`FAILPATH_CHECK: PASS — …`); this script reads
 # it live over Chrome's DevTools endpoint.
 #
@@ -138,7 +141,7 @@ if [[ "$serving" -ne 1 ]]; then
   exit 2
 fi
 
-echo ">>> [4/5] taking both failure paths headless..."
+echo ">>> [4/5] taking every failure path headless..."
 # ⚠️ NOT --virtual-time-budget: the fetch that 404s and the WebSocket handshake both resolve on a
 # wall clock, and fast-forwarding virtual time races past them.
 "$CHROME" --headless=new \

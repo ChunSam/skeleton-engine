@@ -6,6 +6,8 @@ pub const DEFAULT_MAX_PENDING_EVENTS: usize = 1024;
 /// Default native socket read timeout — how often the background client thread wakes to flush
 /// queued outbound messages. The historical hardcoded value (5 ms). See [`NetworkConfig::read_timeout`].
 pub const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5);
+/// Default native connect + handshake deadline. See [`NetworkConfig::connect_timeout`].
+pub const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// ECS events emitted by [`NetworkSystem`](crate::NetworkSystem) every frame.
 ///
@@ -15,11 +17,33 @@ pub const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_
 #[derive(Clone, Debug)]
 pub enum NetworkEvent {
     Connected,
-    Disconnected { reason: String },
+    Disconnected {
+        reason: String,
+    },
     BinaryMessage(Vec<u8>),
     TextMessage(String),
-    MessageTooLarge { len: usize, limit: usize },
-    ReceiveQueueFull { dropped: usize, capacity: usize },
+    /// The peer sent a message over [`NetworkConfig::max_message_bytes`]. The connection is then
+    /// closed — a [`Disconnected`](Self::Disconnected) follows on both targets. Like the
+    /// lifecycle events, it is never dropped from a full receive queue.
+    ///
+    /// What is buffered before the refusal is **bounded**, not zero. Native: a single frame is
+    /// refused from its header, before its payload; a fragmented message is refused once the
+    /// fragments read so far pass the limit, so at most about one frame's worth over it. Web: the
+    /// `ArrayBuffer` and over-long text are refused before any copy into linear memory; text
+    /// whose UTF-16 length is within the limit is copied (at most 3× the limit as UTF-8) and then
+    /// checked in bytes.
+    ///
+    /// `len`: native — the frame's declared length, or the fragments' running total; web — the
+    /// byte length for binary, and for text either the UTF-16 length (a lower bound of the byte
+    /// count, when refused before the copy) or the UTF-8 byte count (when refused after it).
+    MessageTooLarge {
+        len: usize,
+        limit: usize,
+    },
+    ReceiveQueueFull {
+        dropped: usize,
+        capacity: usize,
+    },
     Error(String),
 }
 
@@ -44,6 +68,9 @@ pub enum NetworkEvent {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetworkConfig {
+    /// The largest inbound message accepted. Anything larger is refused with what is buffered
+    /// first kept bounded (not always zero — see [`NetworkEvent::MessageTooLarge`]), and ends the
+    /// connection.
     pub max_message_bytes: usize,
     /// Max outbound queue size. When exceeded, `send_text`/`send_bytes` drops the message.
     ///
@@ -66,6 +93,11 @@ pub struct NetworkConfig {
     /// Clamped to a 1 ms floor (a zero timeout would block the thread forever). Has **no effect** on
     /// WASM, whose receive path is event-driven. Defaults to [`DEFAULT_READ_TIMEOUT`] (5 ms).
     pub read_timeout: std::time::Duration,
+    /// Native only: the deadline for the TCP connect and the WebSocket handshake together. A
+    /// server that accepts the connection and never answers yields [`NetworkEvent::Error`] after
+    /// this long instead of holding the client thread forever. Has **no effect** on WASM, where
+    /// the browser owns the handshake. Defaults to [`DEFAULT_CONNECT_TIMEOUT`] (10 s).
+    pub connect_timeout: std::time::Duration,
 }
 
 impl Default for NetworkConfig {
@@ -76,6 +108,7 @@ impl Default for NetworkConfig {
             max_pending_events: DEFAULT_MAX_PENDING_EVENTS,
             max_buffered_bytes: None,
             read_timeout: DEFAULT_READ_TIMEOUT,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         }
     }
 }
