@@ -20,6 +20,10 @@ pub(crate) struct CrossfadeState {
     pub to_timer: f32,
     pub elapsed: f32,
     pub duration: f32,
+    /// The incoming clip's own `finished` flag, carried into `AnimationPlayer::finished` when
+    /// it becomes current. Promotion used to keep the OUTGOING clip's flag, so a short one-shot
+    /// that finished mid-fade made the incoming one report finished the moment it took over.
+    pub to_finished: bool,
 }
 
 // ─── Animation data ───────────────────────────────────────────────────────────
@@ -95,7 +99,7 @@ impl AnimationPlayer {
     /// Switches to a clip with a smooth crossfade over `duration` seconds.
     ///
     /// The `BlendWeight` component is updated from 0.0→1.0 during the transition.
-    /// If `duration <= 0.0` the switch is immediate (same as `play`).
+    /// If `duration <= 0.0` or NaN the switch is immediate (same as `play`).
     ///
     /// Calls that re-fire the **same** `clip_index` while a crossfade to that clip is
     /// already in progress are silently ignored (idempotent). This prevents noisy
@@ -124,7 +128,9 @@ impl AnimationPlayer {
                 return;
             }
         }
-        if duration <= 0.0 {
+        // NaN slipped past `<= 0.0` into a fade whose `elapsed >= duration` end test could
+        // never pass.
+        if duration.is_nan() || duration <= 0.0 {
             self.play(clip_index);
             return;
         }
@@ -134,14 +140,17 @@ impl AnimationPlayer {
             self.current_clip = cf.to_clip;
             self.current_frame = cf.to_frame;
             self.timer = cf.to_timer;
+            self.finished = cf.to_finished;
+        } else {
+            self.finished = false;
         }
-        self.finished = false;
         self.crossfade = Some(CrossfadeState {
             to_clip: clip_index,
             to_frame: 0,
             to_timer: 0.0,
             elapsed: 0.0,
             duration,
+            to_finished: false,
         });
     }
 
@@ -227,6 +236,26 @@ mod tests {
             make_clip(4, 10.0, true),
             make_clip(4, 10.0, true),
         ])
+    }
+
+    /// A NaN crossfade duration passed `duration <= 0.0`, so `elapsed >= NaN` never held: the
+    /// fade never ended, `AnimationEnd` never fired and the blend tree deferred forever.
+    #[test]
+    fn nan_crossfade_duration_switches_immediately() {
+        let mut world = crate::ecs::World::new();
+        let e = world.spawn();
+        world.add_component(e, make_player());
+        world
+            .get_mut::<AnimationPlayer>(e)
+            .unwrap()
+            .play_with_crossfade(1, f32::NAN);
+        let mut sys = crate::animation::system::AnimationSystem::new();
+        for _ in 0..10 {
+            sys.run(&mut world, 0.1);
+        }
+        let p = world.get::<AnimationPlayer>(e).unwrap();
+        assert!(!p.is_crossfading(), "a NaN fade must not stay in flight");
+        assert_eq!(p.current_clip, 1);
     }
 
     // ── Bug #1: third-clip interrupt should promote B to FROM, not revert to A ──

@@ -95,6 +95,14 @@ impl AnimationClipSet {
             )));
         }
 
+        // `columns * rows` in `u32` panicked in debug and wrapped in release, so an absurd
+        // atlas (70000x70000) accepted out-of-range indices instead of failing to load.
+        let Some(cells) = columns.checked_mul(rows) else {
+            return Err(ClipSetError::Ron(format!(
+                "atlas {columns}x{rows} has more cells than fit in u32"
+            )));
+        };
+
         // Collect clip names and sort for deterministic ordering.
         let mut entries: Vec<(String, ClipDef)> = def.clips.into_iter().collect();
         entries.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -105,10 +113,10 @@ impl AnimationClipSet {
         for (name, clip_def) in entries {
             // Validate that every frame index lies within the atlas bounds.
             for &i in &clip_def.frames {
-                if i >= columns * rows {
+                if i >= cells {
                     return Err(ClipSetError::Ron(format!(
                         "frame index {i} exceeds {columns}x{rows} atlas (max index {})",
-                        columns * rows - 1,
+                        cells - 1,
                     )));
                 }
             }
@@ -350,6 +358,27 @@ mod tests {
 )"#;
         let result = AnimationClipSet::from_ron_str(ron);
         assert!(result.is_err(), "rows=0 atlas must return Err, not panic");
+    }
+
+    /// `columns * rows` overflowing `u32` must be a loud error — it panicked in debug and
+    /// wrapped in release (70000×70000 wraps to 605 032 704, accepting garbage indices).
+    #[test]
+    fn atlas_cell_count_overflow_returns_err() {
+        let ron = r#"(
+    atlas: (columns: 70000, rows: 70000),
+    clips: {
+        "idle": (frames: [0], fps: 6.0, looping: true),
+    },
+)"#;
+        match AnimationClipSet::from_ron_str(ron) {
+            Err(ClipSetError::Ron(msg)) => {
+                assert!(
+                    msg.contains("70000x70000"),
+                    "message names the atlas: {msg}"
+                )
+            }
+            other => panic!("expected ClipSetError::Ron, got {other:?}"),
+        }
     }
 
     /// A frame index that exceeds the atlas capacity must return a Ron error.

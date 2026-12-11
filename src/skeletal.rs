@@ -49,7 +49,8 @@ pub struct BoneKeyframe {
     pub scale: Vec2,
 }
 
-/// A keyframe track for a single bone. `keys` must be sorted in ascending `time` order.
+/// A keyframe track for a single bone. `keys` must be sorted in ascending `time` order;
+/// [`SkeletalAnimator::new`] sorts them, so only a track edited after construction can break it.
 #[derive(Debug, Clone)]
 pub struct BoneTrack {
     /// Key into the [`SkeletalAnimator`] bone-name map.
@@ -66,12 +67,15 @@ impl BoneTrack {
         if self.keys.is_empty() {
             return None;
         }
-        if time <= self.keys[0].time {
+        // A NaN time (or NaN key time) fails every comparison, fell through both clamps, and
+        // indexed `keys[0 - 1]` on a single-key track. NaN now holds the first key.
+        let first = self.keys[0].time;
+        if time.is_nan() || first.is_nan() || time <= first {
             let k = &self.keys[0];
             return Some((k.position, k.rotation, k.scale));
         }
         let last = self.keys.last().unwrap();
-        if time >= last.time {
+        if last.time.is_nan() || time >= last.time {
             return Some((last.position, last.rotation, last.scale));
         }
         // Find the two keys [a, b] bracketing time
@@ -128,7 +132,13 @@ pub struct SkeletalAnimator {
 }
 
 impl SkeletalAnimator {
-    pub fn new(clips: Vec<SkeletalClip>, bones: HashMap<String, Entity>) -> Self {
+    ///
+    /// Sorts every track's keys by `time` (as `timeline::Track` does) — `BoneTrack::sample`
+    /// requires ascending keys and hand-written or loaded data need not provide them.
+    pub fn new(mut clips: Vec<SkeletalClip>, bones: HashMap<String, Entity>) -> Self {
+        for track in clips.iter_mut().flat_map(|c| c.tracks.iter_mut()) {
+            track.keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+        }
         Self {
             clips,
             current: 0,
@@ -183,7 +193,8 @@ impl SkeletalAnimator {
             return false;
         }
         match self.clips.get(self.current) {
-            Some(c) => !c.looping && self.time >= c.duration,
+            // `max(0.0)` maps a negative or NaN duration to 0, matching the system's clamp.
+            Some(c) => !c.looping && self.time >= c.duration.max(0.0),
             None => false,
         }
     }
@@ -230,7 +241,11 @@ impl System for SkeletalAnimationSystem {
                     // before its first keyframe forever, and `is_finished()` — which tests
                     // `time >= duration` — could never become true, so a "play it backwards then
                     // continue" sequence hung indefinitely.
-                    anim.time = anim.time.clamp(0.0, duration);
+                    //
+                    // `f32::clamp` panics when `max < min` or a bound is NaN, so loaded data with
+                    // `duration: -1.0` (or NaN) panicked here on the first frame; `max(0.0)` maps
+                    // both to an empty clip.
+                    anim.time = anim.time.clamp(0.0, duration.max(0.0));
                 }
                 let time = anim.time;
 
@@ -288,7 +303,8 @@ impl SkeletonBuilder {
 
     /// Adds a bone and attaches it to the `parent_name` bone. Attaches `sprite` if provided.
     ///
-    /// Falls back to the root if `parent_name` is not yet registered.
+    /// Falls back to the root — **with a warning** — if `parent_name` is not yet registered
+    /// (a typo or out-of-order build would otherwise silently re-root the bone).
     pub fn add_bone(
         &mut self,
         world: &mut World,
@@ -297,14 +313,24 @@ impl SkeletonBuilder {
         local_transform: Transform,
         sprite: Option<Sprite>,
     ) -> Entity {
-        let parent = self.bones.get(parent_name).copied().unwrap_or(self.root);
+        let name = name.into();
+        let parent = match self.bones.get(parent_name) {
+            Some(&p) => p,
+            None => {
+                log::warn!(
+                    "SkeletonBuilder::add_bone: bone {name:?} names unknown parent \
+                     {parent_name:?} — attaching it to the root"
+                );
+                self.root
+            }
+        };
         let bone = world.spawn();
         world.add_component(bone, local_transform);
         if let Some(s) = sprite {
             world.add_component(bone, s);
         }
         attach(world, bone, parent);
-        self.bones.insert(name.into(), bone);
+        self.bones.insert(name, bone);
         bone
     }
 
@@ -521,5 +547,98 @@ mod tests {
         let anim = world.get_mut::<SkeletalAnimator>(root).unwrap();
         assert!(anim.play_named("wave"));
         assert!(!anim.play_named("nope"));
+    }
+
+    fn one_bone_world(clip: SkeletalClip) -> (World, Entity, Entity) {
+        let mut world = World::new();
+        let mut b = SkeletonBuilder::new(&mut world, "root", Transform::default());
+        let arm = b.add_bone(&mut world, "arm", "root", Transform::default(), None);
+        let root = b.finish(&mut world, vec![clip]);
+        (world, root, arm)
+    }
+
+    /// Loaded data with a negative or NaN duration on a one-shot clip reached
+    /// `f32::clamp(0.0, duration)`, which panics when `max < min` or either bound is NaN.
+    #[test]
+    fn negative_or_nan_duration_does_not_panic() {
+        for duration in [-1.0, f32::NAN] {
+            let clip = SkeletalClip {
+                name: "bad".into(),
+                duration,
+                looping: false,
+                tracks: vec![BoneTrack {
+                    bone: "arm".into(),
+                    keys: vec![kf(0.0, 3.0, 0.0)],
+                }],
+            };
+            let (mut world, root, _) = one_bone_world(clip);
+            SkeletalAnimationSystem.run(&mut world, 0.1);
+            let anim = world.get::<SkeletalAnimator>(root).unwrap();
+            assert_eq!(anim.time, 0.0, "duration {duration}: time pinned at 0");
+            assert!(
+                anim.is_finished(),
+                "duration {duration}: an empty clip is finished"
+            );
+        }
+    }
+
+    /// A single-key track sampled at NaN time fell through both clamps and indexed
+    /// `keys[0 - 1]`.
+    #[test]
+    fn single_key_track_at_nan_time_does_not_panic() {
+        let track = BoneTrack {
+            bone: "b".into(),
+            keys: vec![kf(0.5, 7.0, 0.0)],
+        };
+        assert_eq!(track.sample(f32::NAN).unwrap().0.x, 7.0);
+        let two = BoneTrack {
+            bone: "b".into(),
+            keys: vec![kf(0.0, 1.0, 0.0), kf(1.0, 2.0, 0.0)],
+        };
+        assert_eq!(
+            two.sample(f32::NAN).unwrap().0.x,
+            1.0,
+            "NaN time holds the first key"
+        );
+    }
+
+    /// `BoneTrack::keys` were documented "must be sorted" but never sorted — unlike
+    /// `timeline::Track` — so hand-written or loaded keys out of order sampled garbage.
+    /// `SkeletalAnimator::new` now sorts every track.
+    #[test]
+    fn unsorted_keys_are_sorted_by_the_animator() {
+        let clip = SkeletalClip {
+            name: "c".into(),
+            duration: 2.0,
+            looping: false,
+            tracks: vec![BoneTrack {
+                bone: "arm".into(),
+                keys: vec![kf(2.0, 20.0, 0.0), kf(0.0, 0.0, 0.0)],
+            }],
+        };
+        let (mut world, _, arm) = one_bone_world(clip);
+        SkeletalAnimationSystem.run(&mut world, 1.0);
+        let x = world.get::<Transform>(arm).unwrap().position.x;
+        assert!((x - 10.0).abs() < 1e-3, "expected 10 at t=1, got {x}");
+    }
+
+    /// An unknown parent name still falls back to the root (the signature is unchanged), but
+    /// now logs a warning. The warning itself is not assertable here — no log capture exists in
+    /// the test harness — so this pins the fallback.
+    #[test]
+    fn add_bone_with_unknown_parent_falls_back_to_root() {
+        let mut world = World::new();
+        let mut b = SkeletonBuilder::new(&mut world, "root", Transform::default());
+        let bone = b.add_bone(
+            &mut world,
+            "hand",
+            "no-such-arm",
+            Transform::default(),
+            None,
+        );
+        assert_eq!(
+            world.get::<crate::hierarchy::Parent>(bone).map(|p| p.0),
+            Some(b.root())
+        );
     }
 }

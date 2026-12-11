@@ -69,25 +69,38 @@ impl<T: Clone + Lerp> Track<T> {
             return None;
         }
 
-        // Before first keyframe — clamp to first value
-        if t <= self.keyframes[0].time {
+        // Skip NaN-time keyframes. `total_cmp` sorts them to the ends (+NaN last, -NaN first),
+        // where one became a segment endpoint with a NaN span and leaked its value
+        // (`[0→0, 1→1, NaN→99]` sampled at 1.5 gave 99). A track of only NaN times falls
+        // back to the first value rather than panicking.
+        let start = self.keyframes.iter().position(|kf| !kf.time.is_nan());
+        let Some(start) = start else {
             return Some(self.keyframes[0].value.clone());
+        };
+        let end = self
+            .keyframes
+            .iter()
+            .rposition(|kf| !kf.time.is_nan())
+            .unwrap()
+            + 1;
+        let keys = &self.keyframes[start..end];
+
+        // Before first keyframe — clamp to first value
+        if t <= keys[0].time {
+            return Some(keys[0].value.clone());
         }
 
         // After last keyframe — clamp to last value
-        let last = self.keyframes.last().unwrap();
+        let last = keys.last().unwrap();
         if t >= last.time {
             return Some(last.value.clone());
         }
 
-        // Find the last keyframe with time <= t.
-        // In a degenerate track where all keyframe times are NaN, rposition returns None
-        // (NaN <= t == false). Fall back to the first value instead of panicking.
-        let Some(idx) = self.keyframes.iter().rposition(|kf| kf.time <= t) else {
-            return Some(self.keyframes[0].value.clone());
-        };
-        let a = &self.keyframes[idx];
-        let b = &self.keyframes[idx + 1];
+        // Find the last keyframe with time <= t. `keys[0].time < t < last.time`, so it exists
+        // and is not the last one.
+        let idx = keys.iter().rposition(|kf| kf.time <= t).unwrap();
+        let a = &keys[idx];
+        let b = &keys[idx + 1];
 
         let span = b.time - a.time;
         let local_t = if span > 1e-6 {
@@ -497,6 +510,21 @@ mod tests {
             v.is_some(),
             "normal sample must not panic with NaN keyframe"
         );
+    }
+
+    /// A NaN-time keyframe sorts last (`total_cmp`) and became the segment's `b`: the span was
+    /// NaN, `local_t` fell back to 1.0, and its value leaked. A negative NaN sorts first and
+    /// leaked the same way below the first real key. NaN-time keys are now skipped.
+    #[test]
+    fn nan_time_keyframe_value_does_not_leak() {
+        let mut track: Track<f32> = Track::new();
+        track.add(0.0, 0.0, Easing::Linear);
+        track.add(1.0, 1.0, Easing::Linear);
+        track.add(f32::NAN, 99.0, Easing::Linear);
+        track.add(-f32::NAN, -99.0, Easing::Linear);
+        assert_eq!(track.sample(1.5), Some(1.0), "after the last real key");
+        assert_eq!(track.sample(0.5), Some(0.5), "between real keys");
+        assert_eq!(track.sample(-1.0), Some(0.0), "before the first real key");
     }
 
     #[test]

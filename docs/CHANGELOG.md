@@ -4,6 +4,30 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.164.1
+
+### Animation: restarting self-transitions, crossfade events, no NaN panics
+
+Fixes the two fix-now rows and eight backlog rows of the 2026-12-08 animation review (group 8 in
+`docs/NEXT_WORK.md`).
+
+- **A self-transition restarts its clip** even when crossfaded, and so does a transition between
+  two states that share a clip — `attack → attack` on `AnimationEnd` played once and froze.
+- **A state machine and a blend tree can share an entity.** The machine's per-frame resync
+  reverted the tree's clip after every fade; it now resyncs only once after an explicit state
+  change (`set_current_state`, `set_state_clip` on the current state, or a freshly loaded
+  machine), so a state set from code still plays and can exit.
+- **Crossfades emit events from both clips.** Frames the incoming clip passes during a fade fire
+  their events (a frame-1 "hit" on a short attack was lost), including from an empty outgoing
+  clip; the outgoing clip advances up to the fade's end. The incoming clip keeps its own finished
+  state instead of inheriting the outgoing one's. A NaN fade duration switches immediately.
+- **No panics or hangs on bad numbers:** a negative or NaN skeletal clip duration, a NaN sample
+  time on a one-key skeletal track, a NaN or huge `dt` (or a negative segment) in a looping
+  `TweenSequence`, and an atlas whose `columns × rows` overflows (now an `Err`).
+- **Skeletal and timeline data:** `SkeletalAnimator::new` sorts each track's keys; `add_bone` with
+  an unknown parent warns before rooting the bone; a NaN-time timeline keyframe no longer leaks
+  its value into a segment.
+
 ## 0.164.0
 
 ### Game logic: timers that catch up, scripts that start once, dialogue and behaviour fixes

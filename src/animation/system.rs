@@ -17,6 +17,11 @@ use crate::renderer::uv::BlendUv;
 #[derive(Default)]
 pub struct AnimationSystem {
     scratch: Vec<Entity>,
+    /// Frames the current (outgoing) clip's playhead entered this tick, for one entity at a time.
+    /// Scratch: cleared per entity, so the hot path allocates nothing after warm-up.
+    entered: Vec<usize>,
+    /// The same for the incoming clip of a crossfade.
+    entered_to: Vec<usize>,
     /// Set once after warning that `AnimationEvents` are present but `Events<AnimationEvent>` was
     /// never registered, so the warning is not repeated every frame.
     warned_no_event_bus: bool,
@@ -55,104 +60,70 @@ impl System for AnimationSystem {
             .extend(world.query::<AnimationPlayer>().map(|(e, _)| e));
 
         // Frame events entered this tick, flushed into `Events<AnimationEvent>` after the loop.
-        // Local (not on `self`) because the loop holds `&self.scratch`; both vecs stay empty —
-        // and therefore unallocated — on the hot path where no frame advances / no events match.
+        // Local, and stays empty — therefore unallocated — on the hot path where no event matches.
         let mut pending: Vec<AnimationEvent> = Vec::new();
 
-        for &entity in &self.scratch {
-            // Frames the playhead *entered* (transitioned onto) this tick, and the clip they belong
-            // to. Captured during the borrowed advance below, matched against `AnimationEvents` once
-            // the borrow is released.
-            let mut entered_frames: Vec<usize> = Vec::new();
+        for i in 0..self.scratch.len() {
+            let entity = self.scratch[i];
+            // Frames the playhead *entered* (transitioned onto) this tick, per side, and the clip
+            // each belongs to. Captured during the borrowed advance below, matched against
+            // `AnimationEvents` once the borrow is released.
+            self.entered.clear();
+            self.entered_to.clear();
             let mut active_clip = 0usize;
+            let mut to_clip_index = 0usize;
 
             let (uv, weight, blend_uv) = {
                 let Some(player) = world.get_mut::<AnimationPlayer>(entity) else {
                     continue;
                 };
 
-                // ── Advance crossfade ────────────────────────────────────────────
+                // ── Advance current (outgoing) clip ──────────────────────────
                 //
-                // `crossfade_just_completed` is set when the transition finishes this
-                // tick.  When true, the main-clip advance block below is skipped:
-                // `to_timer` (which already includes this tick's `dt`) is carried into
-                // `player.timer`, so adding `dt` again would double-count the delta and
-                // cause a visible low-fps first-frame stutter.
-                let mut crossfade_just_completed = false;
-                if let Some(cf) = player.crossfade.as_mut() {
-                    cf.elapsed += dt;
-
-                    // Advance to_clip frames
-                    if let Some(to_clip) = player.clips.get(cf.to_clip) {
-                        if !to_clip.frames.is_empty() {
-                            // If fps <= 0 (stopped / invalid value), set frame_dur = +inf so
-                            // the while loop never executes. Prevents an infinite loop (hang)
-                            // when fps < 0 would make frame_dur negative.
-                            let dur = frame_dur(to_clip.fps);
-                            cf.to_timer += dt;
-                            while cf.to_timer >= dur {
-                                cf.to_timer -= dur;
-                                let n = player.clips[cf.to_clip].frames.len();
-                                if player.clips[cf.to_clip].looping {
-                                    cf.to_frame = (cf.to_frame + 1) % n;
-                                } else {
-                                    cf.to_frame = (cf.to_frame + 1).min(n - 1);
-                                }
-                            }
-                        }
-                    }
-
-                    // Check whether the transition has finished.
-                    // Carry `to_timer` (already advanced by `dt` above) into `player.timer`
-                    // so that the first post-blend frame lasts exactly `frame_dur - to_timer`,
-                    // not `frame_dur` (which would stutter at low fps).  The main-clip advance
-                    // block is then skipped for this tick to avoid counting `dt` twice.
-                    if cf.elapsed >= cf.duration {
-                        let to_clip = cf.to_clip;
-                        let to_frame = cf.to_frame;
-                        let to_timer = cf.to_timer;
-                        player.current_clip = to_clip;
-                        player.current_frame = to_frame;
-                        player.timer = to_timer;
-                        player.crossfade = None;
-                        crossfade_just_completed = true;
-                    }
+                // During a crossfade the outgoing clip advances only by the part of `dt` that
+                // falls inside the fade. On the completion tick it used to be skipped entirely,
+                // so a frame it entered before the fade ended never emitted its event. The
+                // incoming clip's `to_timer` then replaces `player.timer` at the swap below, so
+                // nothing is counted twice.
+                let out_dt = match &player.crossfade {
+                    Some(cf) => (cf.duration - cf.elapsed).max(0.0).min(dt),
+                    None => dt,
+                };
+                let has_frames = player
+                    .clips
+                    .get(player.current_clip)
+                    .is_some_and(|c| !c.frames.is_empty());
+                if !has_frames && player.crossfade.is_none() {
+                    // Nothing to show or advance. During a crossfade, though, fall through: a
+                    // `continue` here skipped the incoming clip's advance and event dispatch
+                    // for the whole fade out of an empty clip.
+                    continue;
                 }
-
-                // ── Advance current clip (from) frames ───────────────────────
-                //
-                // Skip this block when a crossfade completed this tick: `player.timer`
-                // already equals `cf.to_timer` which has `dt` baked in from the to-side
-                // advance above.  Running `timer += dt` again would double-count.
-                if !crossfade_just_completed {
-                    let Some(clip) = player.clips.get(player.current_clip) else {
-                        continue;
-                    };
-                    if clip.frames.is_empty() {
-                        continue;
-                    }
+                if has_frames {
+                    let clip = &player.clips[player.current_clip];
                     // fps <= 0 → frame_dur = +inf — do not advance frames (0 = paused,
-                    // negative = prevent infinite loop). The clip borrow ends at this line.
+                    // negative = prevent infinite loop).
                     let dur = frame_dur(clip.fps);
+                    let n = clip.frames.len();
+                    let looping = clip.looping;
                     active_clip = player.current_clip;
-                    player.timer += dt;
+                    player.timer += out_dt;
                     while player.timer >= dur {
                         player.timer -= dur;
-                        let n = player.clips[player.current_clip].frames.len();
                         let prev_frame = player.current_frame;
-                        if player.clips[player.current_clip].looping {
+                        if looping {
                             player.current_frame = (player.current_frame + 1) % n;
                             // Record only a genuine transition (a 1-frame loop, n == 1, stays put
                             // and emits nothing); a looping clip re-records frame 0 each wrap.
                             if player.current_frame != prev_frame {
-                                entered_frames.push(player.current_frame);
+                                self.entered.push(player.current_frame);
                             }
                         } else {
                             player.current_frame = (player.current_frame + 1).min(n - 1);
                             // Record the entry, but not a held last frame (prev == current), so a
                             // finished clip does not re-emit its last-frame event every tick.
                             if player.current_frame != prev_frame {
-                                entered_frames.push(player.current_frame);
+                                self.entered.push(player.current_frame);
                             }
                             // Non-looping: once the last frame is reached the timer has
                             // already been clamped to that frame; stop draining to avoid
@@ -169,7 +140,52 @@ impl System for AnimationSystem {
                             }
                         }
                     }
-                } // end !crossfade_just_completed
+                }
+
+                // ── Advance crossfade (incoming clip) ────────────────────────
+                if let Some(cf) = player.crossfade.as_mut() {
+                    cf.elapsed += dt;
+
+                    if let Some(to_clip) = player.clips.get(cf.to_clip) {
+                        if !to_clip.frames.is_empty() {
+                            // Same rules as the current clip above, including `finished`, which
+                            // is kept per side (`to_finished`) and carried over at the swap.
+                            let dur = frame_dur(to_clip.fps);
+                            let n = to_clip.frames.len();
+                            let looping = to_clip.looping;
+                            cf.to_timer += dt;
+                            to_clip_index = cf.to_clip;
+                            while cf.to_timer >= dur {
+                                cf.to_timer -= dur;
+                                let prev_frame = cf.to_frame;
+                                if looping {
+                                    cf.to_frame = (cf.to_frame + 1) % n;
+                                } else {
+                                    cf.to_frame = (cf.to_frame + 1).min(n - 1);
+                                }
+                                if cf.to_frame != prev_frame {
+                                    self.entered_to.push(cf.to_frame);
+                                }
+                                if !looping && cf.to_frame + 1 >= n {
+                                    cf.to_timer = 0.0;
+                                    cf.to_finished = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // The transition has finished: the incoming clip becomes current, carrying
+                    // its timer (so the first post-blend frame lasts `frame_dur - to_timer`, no
+                    // low-fps stutter) and its own `finished` flag.
+                    if cf.elapsed >= cf.duration {
+                        player.current_clip = cf.to_clip;
+                        player.current_frame = cf.to_frame;
+                        player.timer = cf.to_timer;
+                        player.finished = cf.to_finished;
+                        player.crossfade = None;
+                    }
+                }
 
                 // ── Determine output UV ───────────────────────────────────────
                 // Always write the from-frame to UvRect; if crossfading, also pass the
@@ -200,17 +216,24 @@ impl System for AnimationSystem {
             world.add_component(entity, blend_uv);
 
             // Match the frames entered this tick against the entity's event defs (if any).
-            if !entered_frames.is_empty() {
+            // Outgoing (current) clip first, then the incoming clip of a crossfade.
+            if !self.entered.is_empty() || !self.entered_to.is_empty() {
                 if let Some(defs) = world.get::<AnimationEvents>(entity) {
-                    for &frame in &entered_frames {
-                        for def in &defs.events {
-                            if def.clip == active_clip && def.frame == frame {
-                                pending.push(AnimationEvent {
-                                    entity,
-                                    clip: active_clip,
-                                    frame,
-                                    tag: def.tag.clone(),
-                                });
+                    let sides = [
+                        (active_clip, &self.entered),
+                        (to_clip_index, &self.entered_to),
+                    ];
+                    for (clip, frames) in sides {
+                        for &frame in frames {
+                            for def in &defs.events {
+                                if def.clip == clip && def.frame == frame {
+                                    pending.push(AnimationEvent {
+                                        entity,
+                                        clip,
+                                        frame,
+                                        tag: def.tag.clone(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -513,6 +536,132 @@ mod tests {
         assert_eq!(events[0].frame, 2);
         assert_eq!(events[0].clip, 0);
         assert_eq!(events[0].entity, e);
+    }
+
+    /// Frames the **incoming** clip enters during a crossfade emit their events. Only the
+    /// outgoing clip used to emit, so a "hit" on frame 1 of a short attack faded in over longer
+    /// than one frame was lost entirely — the clip was already past frame 1 when it became
+    /// current. Each frame fires once: not again when the fade completes.
+    #[test]
+    fn incoming_clip_emits_events_during_crossfade() {
+        let (mut world, e) = world_with_events(AnimationEvents::new().on(1, 1, "hit"));
+        world
+            .get_mut::<AnimationPlayer>(e)
+            .unwrap()
+            .clips
+            .push(make_clip(3, 10.0, false));
+        world
+            .get_mut::<AnimationPlayer>(e)
+            .unwrap()
+            .play_with_crossfade(1, 0.3);
+        let mut sys = AnimationSystem::new();
+        let mut hits = 0;
+        for _ in 0..10 {
+            sys.run(&mut world, 0.05);
+            hits += drain_events(&world)
+                .iter()
+                .filter(|ev| ev.clip == 1 && ev.frame == 1 && ev.tag == "hit")
+                .count();
+            world
+                .resource_mut::<Events<AnimationEvent>>()
+                .unwrap()
+                .flush();
+        }
+        assert!(!world.get::<AnimationPlayer>(e).unwrap().is_crossfading());
+        assert_eq!(
+            hits, 1,
+            "the incoming clip's frame-1 event fires exactly once"
+        );
+    }
+
+    /// Collects every event over `ticks` ticks of `dt`, flushing the bus between ticks.
+    fn run_collect(
+        world: &mut World,
+        sys: &mut AnimationSystem,
+        ticks: usize,
+        dt: f32,
+    ) -> Vec<AnimationEvent> {
+        let mut all = Vec::new();
+        for _ in 0..ticks {
+            sys.run(world, dt);
+            all.extend(drain_events(world));
+            world
+                .resource_mut::<Events<AnimationEvent>>()
+                .unwrap()
+                .flush();
+        }
+        all
+    }
+
+    /// Crossfading out of an EMPTY clip: the outgoing advance hit `continue`, which skipped
+    /// event dispatch for the whole entity, so the incoming clip's frame-1 event was recorded
+    /// and then dropped — and later ticks never re-enter frame 1.
+    #[test]
+    fn incoming_events_fire_when_outgoing_clip_is_empty() {
+        let (mut world, e) = world_with_events(AnimationEvents::new().on(1, 1, "hit"));
+        {
+            let p = world.get_mut::<AnimationPlayer>(e).unwrap();
+            p.clips[0] = make_clip(0, 10.0, true);
+            p.clips.push(make_clip(3, 10.0, false));
+            p.play_with_crossfade(1, 0.3);
+        }
+        let mut sys = AnimationSystem::new();
+        let hits = run_collect(&mut world, &mut sys, 10, 0.05)
+            .iter()
+            .filter(|ev| ev.clip == 1 && ev.frame == 1)
+            .count();
+        assert_eq!(hits, 1, "the incoming frame-1 event must fire once");
+    }
+
+    /// On the tick a fade completes, the outgoing clip did not advance at all, so a frame it
+    /// enters inside the fade's remaining time never emitted. Fade elapsed 0.15 of 0.2,
+    /// outgoing timer 0.06 at 10 fps, tick 0.1: the outgoing clip reaches its next frame at
+    /// +0.04 — inside the fade's remaining 0.05 — and that frame's event must fire. (A timer of
+    /// exactly 0.05 lands on the fade's end, where f32 rounding decides either way.)
+    #[test]
+    fn outgoing_events_fire_on_the_fade_completion_tick() {
+        let (mut world, e) = world_with_events(AnimationEvents::new().on(0, 1, "out"));
+        {
+            let p = world.get_mut::<AnimationPlayer>(e).unwrap();
+            p.clips.push(make_clip(4, 10.0, true));
+            p.play_with_crossfade(1, 0.2);
+            p.timer = 0.06;
+            p.crossfade.as_mut().unwrap().elapsed = 0.15;
+        }
+        let mut sys = AnimationSystem::new();
+        let evs = run_collect(&mut world, &mut sys, 1, 0.1);
+        assert!(!world.get::<AnimationPlayer>(e).unwrap().is_crossfading());
+        assert_eq!(
+            evs.iter()
+                .filter(|ev| ev.clip == 0 && ev.frame == 1)
+                .count(),
+            1,
+            "the outgoing frame entered inside the fade must emit"
+        );
+    }
+
+    /// A short one-shot finishing during its fade into a longer one-shot set `finished`, and
+    /// promotion kept the flag: the incoming clip reported finished the moment it became current.
+    #[test]
+    fn incoming_clip_does_not_inherit_outgoing_finished() {
+        let mut world = World::new();
+        let e = world.spawn();
+        let mut p =
+            AnimationPlayer::new(vec![make_clip(2, 10.0, false), make_clip(8, 10.0, false)]);
+        p.play_with_crossfade(1, 0.3);
+        world.add_component(e, p);
+        let mut sys = AnimationSystem::new();
+        for _ in 0..4 {
+            sys.run(&mut world, 0.1);
+        }
+        let p = world.get::<AnimationPlayer>(e).unwrap();
+        assert!(!p.is_crossfading());
+        assert_eq!(p.current_clip, 1);
+        assert!(
+            !p.is_clip_finished(1),
+            "an 8-frame clip at frame {} is not finished",
+            p.current_frame
+        );
     }
 
     #[test]

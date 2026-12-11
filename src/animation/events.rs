@@ -40,8 +40,9 @@ pub struct FrameEvent {
 ///
 /// Events fire on frame **transitions**, not on the frame currently shown: the clip's initial frame
 /// at spawn does not fire (it is never "entered"), and a looping clip re-fires a frame-0 event each
-/// time it wraps back to 0. During a crossfade, only the outgoing (current) clip emits; the incoming
-/// clip starts emitting once the crossfade completes and it becomes current.
+/// time it wraps back to 0. During a crossfade **both** clips emit — the outgoing (current) clip and
+/// the incoming one — so a frame the incoming clip passes mid-fade still fires, once. The incoming
+/// clip's own starting frame 0 does not fire (it is never entered).
 ///
 /// ```
 /// # use engine::AnimationEvents;
