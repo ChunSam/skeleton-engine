@@ -182,6 +182,11 @@ pub(crate) fn font_blobs(world: &World) -> (Vec<u8>, Vec<Vec<u8>>) {
 
 /// The world's [`TextMeasurer`], created from [`FontData`]/[`ExtraFonts`] on first use.
 ///
+/// ⚠️ Built **once**, like the renderer's font system: a later insert/replace of `FontData` or
+/// `ExtraFonts` is not picked up (rebuilding only the measurer would make it disagree with the
+/// text actually drawn). Insert fonts before the first measurement and before `App::run()`; a
+/// font change needs a restart.
+///
 /// Callable from a `System::run` — it borrows only the world, never the renderer.
 ///
 /// ```rust,no_run
@@ -254,6 +259,34 @@ mod tests {
         let size = m.measure("Hello", 16.0);
         assert!(size.x > 0.0, "shaped text must have width, got {}", size.x);
         assert_eq!(size.y, 16.0 * 1.2, "one line at 16px");
+    }
+
+    /// Pins build-once: the measurer keeps the font stack it was built with, matching the
+    /// renderer, which reads `FontData`/`ExtraFonts` only at GPU init.
+    #[test]
+    fn measurer_is_built_once_and_ignores_later_font_changes() {
+        let hebrew = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/fonts/NotoSansHebrew-Regular.ttf"
+        ))
+        .to_vec();
+        let mut world = World::new();
+        world.insert_resource(FontData(test_font()));
+        let before = measure_text(&mut world, "Hello", 16.0);
+        world.insert_resource(FontData(hebrew.clone()));
+        let after = measure_text(&mut world, "Hello", 16.0);
+        assert_eq!(before, after, "a font change must not rebuild the measurer");
+        // The Hebrew fixture has no Latin glyphs, so "Hello" is shaped by a system fallback
+        // font. On macOS that fallback measures differently from DejaVu, which is what makes
+        // the equality above able to fail; on CI's Linux image the fallback IS DejaVu, so a
+        // rebuild would be invisible there. Say so rather than assert a machine-dependent
+        // precondition.
+        if before == TextMeasurer::new(&hebrew, &[]).measure("Hello", 16.0) {
+            eprintln!(
+                "measurer_is_built_once: fixture fonts measure alike on this machine — \
+                 the build-once check cannot fail here"
+            );
+        }
     }
 
     #[test]

@@ -144,7 +144,7 @@ pub use floating_text::{
 };
 pub use fov::FovMap;
 #[cfg(not(target_arch = "wasm32"))]
-pub use gpu_particle::{GpuParticleConfig, GpuParticleEmitter};
+pub use gpu_particle::{GpuParticleConfig, GpuParticleEmitter, DEFAULT_GPU_MAX_PER_FRAME};
 pub use hierarchy::{
     attach, descendants, despawn_recursive, detach, reparent, topological_sort_entities, Children,
     GlobalTransform, HierarchySystem, Parent,

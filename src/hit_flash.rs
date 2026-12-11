@@ -18,9 +18,10 @@
 //! ```
 //!
 //! The pre-flash color is captured on the **first** system run, not at construction, so the system
-//! does not need to know the sprite's color in advance. (Re-adding a `HitFlash` while one is still
-//! fading captures the mid-flash color as the new base — to re-trigger cleanly, let the current
-//! flash finish, or set the sprite's color before re-adding.)
+//! does not need to know the sprite's color in advance. (Re-adding a `HitFlash` by hand while one is
+//! still fading captures the mid-flash color as the new base — to re-trigger cleanly, let the
+//! current flash finish, or set the sprite's color before re-adding. The data-driven `Flash`
+//! effect does this for you: a re-flash keeps the original base.)
 
 use crate::color::Color;
 use crate::components::Sprite;
@@ -97,7 +98,20 @@ impl HitFlash {
     /// Whether the flash has run its full duration. [`HitFlashSystem`] removes the component the
     /// frame this becomes true (after restoring the pre-flash color).
     pub fn is_finished(&self) -> bool {
-        self.elapsed >= self.secs
+        // A NaN `secs` counts as finished instead of flashing forever (`x >= NaN` is false).
+        self.elapsed >= self.secs || self.secs.is_nan()
+    }
+
+    /// Adds `flash` to `entity`, keeping the pre-flash base of a flash still in progress.
+    ///
+    /// A plain `add_component` mid-fade replaces the component, and the new one captures the
+    /// sprite's *current* (half-flashed) colour as its base — repeated hits ratchet the sprite
+    /// to permanently white. The engine's data-driven `Flash` effect goes through this.
+    pub(crate) fn add_or_retrigger(world: &mut World, entity: Entity, mut flash: HitFlash) {
+        if let Some(base) = world.get::<HitFlash>(entity).and_then(|f| f.base) {
+            flash.base = Some(base);
+        }
+        world.add_component(entity, flash);
     }
 }
 
@@ -217,6 +231,17 @@ mod tests {
         let e = spawn_sprite(&mut world, Color::BLUE);
         HitFlashSystem.run(&mut world, 0.016);
         assert_eq!(world.get::<Sprite>(e).unwrap().color, Color::BLUE);
+    }
+
+    /// A NaN `secs` must still end the flash and remove the component (not flash forever).
+    #[test]
+    fn nan_secs_finishes() {
+        let mut world = World::new();
+        let e = spawn_sprite(&mut world, Color::RED);
+        world.add_component(e, HitFlash::new(Color::WHITE, f32::NAN));
+        HitFlashSystem.run(&mut world, 0.016);
+        assert!(world.get::<HitFlash>(e).is_none());
+        assert_eq!(world.get::<Sprite>(e).unwrap().color, Color::RED);
     }
 
     #[test]

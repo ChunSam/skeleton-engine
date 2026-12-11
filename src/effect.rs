@@ -189,7 +189,9 @@ pub(crate) fn apply_pending(world: &mut World, actions: Vec<PendingEffect>) {
                 // HitFlashSystem only animates entities with a Sprite — skip otherwise so a
                 // dangling HitFlash isn't left on a sprite-less entity forever.
                 if world.get::<Sprite>(target).is_some() {
-                    world.add_component(target, HitFlash::new(color, secs));
+                    // Keeps the base of a flash still fading — a plain re-add would capture the
+                    // half-white colour as the new base and leave the sprite stuck white.
+                    HitFlash::add_or_retrigger(world, target, HitFlash::new(color, secs));
                 }
             }
             PendingEffect::Tone {
@@ -224,5 +226,37 @@ pub(crate) fn apply_pending(world: &mut World, actions: Vec<PendingEffect>) {
                 world.add_component(e, ParticleBurst { remaining: count });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ecs::System;
+    use crate::hit_flash::HitFlashSystem;
+
+    /// A data-driven `Flash` that lands mid-fade (standing in a damage zone) must fade back to
+    /// the sprite's ORIGINAL colour, not the half-white colour it had when re-flashed.
+    #[test]
+    fn reflash_mid_fade_restores_original_color() {
+        let mut world = World::new();
+        let e = world.spawn();
+        world.add_component(e, Sprite::colored(1.0, 0.0, 0.0));
+        let flash = || PendingEffect::Flash {
+            target: e,
+            color: Color::WHITE,
+            secs: 0.1,
+        };
+        let mut sys = HitFlashSystem;
+        apply_pending(&mut world, vec![flash()]);
+        sys.run(&mut world, 0.05); // half-white now
+        apply_pending(&mut world, vec![flash()]); // re-flash mid-fade
+        sys.run(&mut world, 0.05);
+        apply_pending(&mut world, vec![flash()]); // and again
+        for _ in 0..20 {
+            sys.run(&mut world, 0.05);
+        }
+        assert!(world.get::<HitFlash>(e).is_none(), "flash finished");
+        assert_eq!(world.get::<Sprite>(e).unwrap().color, Color::RED);
     }
 }
