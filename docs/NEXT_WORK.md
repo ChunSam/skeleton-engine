@@ -239,7 +239,8 @@ which also closes group 2's `hierarchy::attach` cycle row (the two overlapped). 
 fix-now rows and 6 of its 10 backlog rows in v0.161.1; group 5's 3 fix-now rows and 4 of
 its 10 backlog rows in v0.162.0 (a fifth did not reproduce); group 6's 2 fix-now rows and 8 of
 its 12 backlog rows in v0.163.0 (two more pinned as-is); group 7's 3 fix-now rows and 9 of
-its 12 backlog rows in v0.164.0 (one more pinned as-is).**
+its 12 backlog rows in v0.164.0 (one more pinned as-is); group 8's 2 fix-now rows and 8 of
+its 11 backlog rows in v0.164.1.**
 
 **The 2026-09-11 audio review closed in v0.159.5, all 9 rows**, including the measured crossfade
 fix; the later channel-transition analysis finding is fixed too. The editor continuation
@@ -636,7 +637,7 @@ nothing per frame (read-derived from rhai's tuple `FuncArgs`).
 | ~~A branch node with no choice falls through to the next node; accidental fall-through into a sibling branch and unreachable nodes are not reported.~~ **DONE v0.164.0** — `DialogueTree::warnings()`, load not blocked. Tests `branch_falling_into_sibling_branch_is_reported`, `unreachable_node_is_reported`, `well_formed_trees_have_no_flow_warnings` | `src/dialogue/tree.rs:168-200` | Unit test |
 | **(UNMEASURED)** `DialogueSystem` clones `DialogueStyle` and all of `DialogueVars` every frame, even with no dialogue box. | `src/dialogue/system.rs:64-77` | `tests/per_frame_alloc.rs` |
 
-### Open — the 2026-12-08 animation review (group 8)
+### Fix-now closed in v0.164.1 — the 2026-12-08 animation review (group 8)
 
 Group 8 of the same plan: **13 files / 5,936 lines** (`src/animation/*`, `skeletal.rs`, `tween.rs`,
 `timeline.rs`, `anim_effect.rs`) by the same Claude pass. ⚠️ **Not read in full:**
@@ -647,25 +648,33 @@ names; the other 12 files were read in order with their tests. `skeletal`, `time
 ⚠️ **Every row is read-derived; none was reproduced.** Both fix-now rows were re-read by a second
 session — marked *(re-read)*.
 
-**Fix now — wrong behaviour (2)**
+**Fix now — wrong behaviour (2) — both closed in v0.164.1**, plus eight of the eleven backlog rows
+(all but the three unmeasured ones). Each fix has a unit test seen to fail with the fix reverted,
+bar the `add_bone` warning (no log capture in tests — only the root fallback is pinned). Three
+Codex passes (5, 1, then none) widened the work: the blend-tree fix first disabled the machine's
+resync entirely, which stalled a state set from code — it now resyncs once per explicit state
+change, via a non-serialized flag kept out of equality and set on deserialize; an empty outgoing
+clip still dropped incoming events; the outgoing clip's events and the incoming clip's finished
+state were lost at the fade boundary (both pre-existing). ⚠️ Behaviour changes: a transition into
+a state whose clip is already playing restarts it; crossfades now emit the incoming clip's events.
 
 | Item | Where | What settles it |
 |---|---|---|
-| *(re-read)* **A crossfaded self-transition does not restart the clip.** With `crossfade_dur > 0` the state machine calls `play_with_crossfade` before the `self_transition` branch, and that returns early for the same clip — the instant-transition fix never reached the crossfade path. `attack → attack` on `AnimationEnd` with a 0.1 s fade plays once, freezes on the last frame, and re-fires the transition every frame. Two different states sharing one clip have the same problem on the instant path. | `src/animation/state_machine.rs:517-521`, `player.rs:118-120` | Unit test: one-shot clip, crossfaded self-transition, `current_frame` returns to 0 |
-| *(re-read)* **`f32::clamp(0.0, duration)` panics on a negative or NaN skeletal clip duration** — loaded data with `duration: -1.0, looping: false` panics `SkeletalAnimationSystem` on the first frame. | `src/skeletal.rs:233` | Unit test: duration -1 does not panic |
+| ~~*(re-read)* **A crossfaded self-transition does not restart the clip.** With `crossfade_dur > 0` the state machine calls `play_with_crossfade` before the `self_transition` branch, and that returns early for the same clip — the instant-transition fix never reached the crossfade path. `attack → attack` on `AnimationEnd` with a 0.1 s fade plays once, freezes on the last frame, and re-fires the transition every frame. Two different states sharing one clip have the same problem on the instant path.~~ **DONE v0.164.1** — same-clip transitions restart before the crossfade branch. Tests `crossfaded_self_transition_restarts_the_clip`, `different_states_sharing_a_clip_restart_it` | `src/animation/state_machine.rs:517-521`, `player.rs:118-120` | Unit test: one-shot clip, crossfaded self-transition, `current_frame` returns to 0 |
+| ~~*(re-read)* **`f32::clamp(0.0, duration)` panics on a negative or NaN skeletal clip duration** — loaded data with `duration: -1.0, looping: false` panics `SkeletalAnimationSystem` on the first frame.~~ **DONE v0.164.1** — duration floored at 0. Test `negative_or_nan_duration_does_not_panic` | `src/skeletal.rs:233` | Unit test: duration -1 does not panic |
 
-**Backlog (11)**
+**Backlog (11) — eight closed in v0.164.1; open: the three unmeasured per-frame costs**
 
 | Item | Where | What settles it |
 |---|---|---|
-| State machine + blend tree on one entity: the state machine's reconcile reverts the clip each time a crossfade ends and the blend tree, having recorded its request, never re-asks. The doc says only that a transition "interrupts" the fade. `platformer_game` avoids it by splitting entities. | `src/animation/state_machine.rs:537-545` vs `blend_tree.rs:21-27` | Unit test |
-| A NaN crossfade duration passes `<= 0.0`, so the fade never ends — `AnimationEnd` never fires and the blend tree defers forever. | `src/animation/player.rs:127` | Unit test |
-| Frames the incoming clip passes during a crossfade emit no events (documented), so a "hit" event on frame 1 of a short attack is lost. | `src/animation/system.rs:85-103`, `events.rs:43-44` | Unit test |
-| `columns * rows` in `u32` without overflow check (`70000 × 70000` from RON). | `src/animation/clip_set.rs:108` | Unit test |
-| A looping `TweenSequence` loop never exits on NaN `dt`, or on `dt` ≳ 1.7e7 (`dt -= 1.0` no longer changes it); a negative segment grows `dt`. Hang-shaped — bound it first. | `src/tween.rs:313-357` | Unit test with a bound |
-| A single-key skeletal track at NaN time underflows `keys[i - 1]` and panics. | `src/skeletal.rs:78-83` | Unit test |
-| Skeletal keys are not sorted (unlike `Track`); `add_bone` with an unknown parent silently roots the bone (`:300`). | `src/skeletal.rs:52, 78-82` | Unit test |
-| A NaN-time timeline keyframe sorts last and leaks its value as the segment's `b` (`[0→0, 1→1, NaN→99]` sampled at 1.5 gives 99); the test checks only `Some`. | `src/timeline.rs:46-58, 86-96` | Unit test |
+| ~~State machine + blend tree on one entity: the state machine's reconcile reverts the clip each time a crossfade ends and the blend tree, having recorded its request, never re-asks. The doc says only that a transition "interrupts" the fade. `platformer_game` avoids it by splitting entities.~~ **DONE v0.164.1** — resync once per explicit state change. Tests `blend_tree_clip_survives_alongside_a_state_machine`, `set_current_state_with_blend_tree_plays_and_exits_the_state`, `empty_blend_tree_does_not_disable_the_resync`, `deserialized_machine_resyncs_once_onto_a_settled_blend_tree`, `round_trip_after_set_current_state_is_equal` | `src/animation/state_machine.rs:537-545` vs `blend_tree.rs:21-27` | Unit test |
+| ~~A NaN crossfade duration passes `<= 0.0`, so the fade never ends — `AnimationEnd` never fires and the blend tree defers forever.~~ **DONE v0.164.1** — switches immediately. Test `nan_crossfade_duration_switches_immediately` | `src/animation/player.rs:127` | Unit test |
+| ~~Frames the incoming clip passes during a crossfade emit no events (documented), so a "hit" event on frame 1 of a short attack is lost.~~ **DONE v0.164.1** — both clips emit; incoming keeps its own finished state. Tests `incoming_clip_emits_events_during_crossfade`, `incoming_events_fire_when_outgoing_clip_is_empty`, `outgoing_events_fire_on_the_fade_completion_tick`, `incoming_clip_does_not_inherit_outgoing_finished` | `src/animation/system.rs:85-103`, `events.rs:43-44` | Unit test |
+| ~~`columns * rows` in `u32` without overflow check (`70000 × 70000` from RON).~~ **DONE v0.164.1** — `checked_mul` → `Err`. Test `atlas_cell_count_overflow_returns_err` | `src/animation/clip_set.rs:108` | Unit test |
+| ~~A looping `TweenSequence` loop never exits on NaN `dt`, or on `dt` ≳ 1.7e7 (`dt -= 1.0` no longer changes it); a negative segment grows `dt`. Hang-shaped — bound it first.~~ **DONE v0.164.1** — NaN/inf/negative handled, wrap keeps the remainder. Tests `looping_sequence_exits_on_nan_and_huge_dt`, `negative_segment_does_not_grow_dt` (child process) | `src/tween.rs:313-357` | Unit test with a bound |
+| ~~A single-key skeletal track at NaN time underflows `keys[i - 1]` and panics.~~ **DONE v0.164.1** — first key returned. Test `single_key_track_at_nan_time_does_not_panic` | `src/skeletal.rs:78-83` | Unit test |
+| ~~Skeletal keys are not sorted (unlike `Track`); `add_bone` with an unknown parent silently roots the bone (`:300`).~~ **DONE v0.164.1** — sorted in `SkeletalAnimator::new`; unknown parent warns. Tests `unsorted_keys_are_sorted_by_the_animator`, `add_bone_with_unknown_parent_falls_back_to_root` | `src/skeletal.rs:52, 78-82` | Unit test |
+| ~~A NaN-time timeline keyframe sorts last and leaks its value as the segment's `b` (`[0→0, 1→1, NaN→99]` sampled at 1.5 gives 99); the test checks only `Some`.~~ **DONE v0.164.1** — NaN-time keys skipped. Test `nan_time_keyframe_value_does_not_leak` | `src/timeline.rs:46-58, 86-96` | Unit test |
 | **(UNMEASURED)** Three `add_component` calls per animated entity per frame (`UvRect`, `BlendWeight`, `BlendUv`). | `src/animation/system.rs:198-200` | `tests/per_frame_alloc.rs` |
 | **(UNMEASURED)** Per-frame `Vec`s, and take/re-add of the timeline component per entity. | `src/timeline.rs:299-380`, `src/skeletal.rs:205, 209-246` | `tests/per_frame_alloc.rs` |
 | **(UNMEASURED)** `anim_effect` deep-copies its binding table on every frame with events. | `src/anim_effect.rs:180-182` | `tests/per_frame_alloc.rs` |

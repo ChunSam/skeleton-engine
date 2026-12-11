@@ -871,3 +871,289 @@ fn set_current_state_resyncs_the_player() {
         "the player still shows the old state's clip"
     );
 }
+
+/// A **crossfaded** self-transition must restart the clip too.
+///
+/// With `crossfade_dur > 0` the system called `play_with_crossfade` before reaching the
+/// self-transition branch, and that returns early for the clip already playing — so
+/// `attack → attack` on `AnimationEnd` froze on the last frame and re-fired every frame.
+#[test]
+fn crossfaded_self_transition_restarts_the_clip() {
+    let mut world = World::new();
+    let e = world.spawn();
+    world.add_component(e, AnimationPlayer::new(vec![one_shot_clip()]));
+
+    let mut sm = AnimationStateMachine::new("attack", 0);
+    sm.add_transition_crossfade("attack", "attack", vec![TransitionCond::AnimationEnd], 0.1);
+    world.add_component(e, sm);
+
+    let mut anim = AnimationSystem::new();
+    let mut stm = StateMachineSystem::new();
+    let mut seen_last_frame = false;
+    let mut restarted = false;
+    for _ in 0..20 {
+        anim.run(&mut world, 0.05);
+        if world.get::<AnimationPlayer>(e).unwrap().current_frame == 1 {
+            seen_last_frame = true;
+        }
+        stm.run(&mut world, 0.05);
+        if seen_last_frame && world.get::<AnimationPlayer>(e).unwrap().current_frame == 0 {
+            restarted = true;
+        }
+    }
+    assert!(seen_last_frame, "the one-shot never reached its last frame");
+    assert!(
+        restarted,
+        "the clip never returned to frame 0 after finishing"
+    );
+}
+
+/// Two **different** states that share one clip: entering the second must restart the clip,
+/// on the instant path as well as the crossfaded one — `play(same)` is a no-op, so the new
+/// state inherited the old one's `finished` and its `AnimationEnd` exit fired at once.
+#[test]
+fn different_states_sharing_a_clip_restart_it() {
+    for fade in [0.0, 0.1] {
+        let mut world = World::new();
+        let e = world.spawn();
+        world.add_component(e, AnimationPlayer::new(vec![one_shot_clip(), loop_clip()]));
+
+        let mut sm = AnimationStateMachine::new("attack1", 0);
+        sm.add_state("attack2", 0);
+        sm.add_state("idle", 1);
+        sm.add_transition_crossfade(
+            "attack1",
+            "attack2",
+            vec![TransitionCond::AnimationEnd],
+            fade,
+        );
+        sm.add_transition("attack2", "idle", vec![TransitionCond::AnimationEnd]);
+        world.add_component(e, sm);
+
+        let mut anim = AnimationSystem::new();
+        let mut stm = StateMachineSystem::new();
+        let mut reached_attack2 = false;
+        for _ in 0..20 {
+            anim.run(&mut world, 0.05);
+            stm.run(&mut world, 0.05);
+            let cur = world
+                .get::<AnimationStateMachine>(e)
+                .unwrap()
+                .current
+                .clone();
+            if cur == "attack2" && !reached_attack2 {
+                reached_attack2 = true;
+                let p = world.get::<AnimationPlayer>(e).unwrap();
+                assert_eq!(
+                    p.current_frame, 0,
+                    "fade {fade}: attack2 must start at frame 0"
+                );
+                assert!(!p.finished, "fade {fade}: attack2 must not start finished");
+                // Next frame must still be attack2 — it has not played yet.
+                anim.run(&mut world, 0.05);
+                stm.run(&mut world, 0.05);
+                assert_eq!(
+                    world.get::<AnimationStateMachine>(e).unwrap().current,
+                    "attack2",
+                    "fade {fade}: attack2 exited before its clip played"
+                );
+            }
+        }
+        assert!(reached_attack2, "fade {fade}: never reached attack2");
+    }
+}
+
+/// A state machine and a `BlendTree1D` on one entity: the machine's idle resync reverted the
+/// player to the state's clip the frame each blend-tree crossfade ended, and the tree — having
+/// recorded its request in `last_clip` — never asked again, so the blend tree could never
+/// change the clip at all.
+#[test]
+fn blend_tree_clip_survives_alongside_a_state_machine() {
+    use crate::animation::{BlendEntry, BlendTree1D, BlendTreeSystem};
+    let mut world = World::new();
+    let e = world.spawn();
+    world.add_component(e, AnimationPlayer::new(vec![loop_clip(), loop_clip()]));
+    world.add_component(e, AnimationStateMachine::new("locomotion", 0));
+    let mut tree = BlendTree1D::new(
+        vec![
+            BlendEntry {
+                threshold: 0.0,
+                clip_index: 0,
+            },
+            BlendEntry {
+                threshold: 1.0,
+                clip_index: 1,
+            },
+        ],
+        0.1,
+    );
+    tree.set_param(2.0);
+    world.add_component(e, tree);
+
+    let mut bt = BlendTreeSystem::new();
+    let mut anim = AnimationSystem::new();
+    let mut stm = StateMachineSystem::new();
+    for _ in 0..10 {
+        bt.run(&mut world, 0.05);
+        anim.run(&mut world, 0.05);
+        stm.run(&mut world, 0.05);
+    }
+    let p = world.get::<AnimationPlayer>(e).unwrap();
+    assert!(!p.is_crossfading());
+    assert_eq!(
+        p.current_clip, 1,
+        "the blend tree's clip was reverted by the resync"
+    );
+}
+
+/// `set_current_state` on an entity that also has a `BlendTree1D` must still start the new
+/// state's clip. Skipping the resync whenever a tree was present left `attack` never playing,
+/// and with `AnimationEnd` as its only exit the machine stalled in it forever.
+#[test]
+fn set_current_state_with_blend_tree_plays_and_exits_the_state() {
+    use crate::animation::{BlendEntry, BlendTree1D, BlendTreeSystem};
+    let mut world = World::new();
+    let e = world.spawn();
+    world.add_component(
+        e,
+        AnimationPlayer::new(vec![loop_clip(), loop_clip(), one_shot_clip()]),
+    );
+    let mut sm = AnimationStateMachine::new("locomotion", 0);
+    sm.add_state("attack", 2);
+    sm.add_transition("attack", "locomotion", vec![TransitionCond::AnimationEnd]);
+    world.add_component(e, sm);
+    let mut tree = BlendTree1D::new(
+        vec![
+            BlendEntry {
+                threshold: 0.0,
+                clip_index: 0,
+            },
+            BlendEntry {
+                threshold: 1.0,
+                clip_index: 1,
+            },
+        ],
+        0.1,
+    );
+    tree.set_param(2.0);
+    world.add_component(e, tree);
+
+    let mut bt = BlendTreeSystem::new();
+    let mut anim = AnimationSystem::new();
+    let mut stm = StateMachineSystem::new();
+    let mut tick = |world: &mut World| {
+        bt.run(world, 0.05);
+        anim.run(world, 0.05);
+        stm.run(world, 0.05);
+    };
+    for _ in 0..6 {
+        tick(&mut world);
+    }
+    assert_eq!(world.get::<AnimationPlayer>(e).unwrap().current_clip, 1);
+
+    assert!(world
+        .get_mut::<AnimationStateMachine>(e)
+        .unwrap()
+        .set_current_state("attack"));
+    let mut saw_attack_clip = false;
+    for _ in 0..10 {
+        tick(&mut world);
+        saw_attack_clip |= world.get::<AnimationPlayer>(e).unwrap().current_clip == 2;
+    }
+    assert!(saw_attack_clip, "the jumped-to state's clip never played");
+    assert_eq!(
+        world.get::<AnimationStateMachine>(e).unwrap().current,
+        "locomotion",
+        "attack's AnimationEnd exit never fired — the machine stalled"
+    );
+}
+
+/// An empty `BlendTree1D` drives nothing, so it must not switch off the ordinary resync.
+#[test]
+fn empty_blend_tree_does_not_disable_the_resync() {
+    use crate::animation::BlendTree1D;
+    let mut world = World::new();
+    let e = world.spawn();
+    world.add_component(e, AnimationPlayer::new(vec![loop_clip(), loop_clip()]));
+    // Initial state "run" (clip 1) while the player shows clip 0: a desync no explicit call made.
+    world.add_component(e, AnimationStateMachine::new("run", 1));
+    world.add_component(e, BlendTree1D::new(vec![], 0.1));
+    StateMachineSystem::new().run(&mut world, 0.05);
+    assert_eq!(world.get::<AnimationPlayer>(e).unwrap().current_clip, 1);
+}
+
+/// A machine loaded or pasted onto an entity whose blend tree has settled must resync once.
+/// Deserialization left `state_changed` false, so on a tree-driven entity the loaded state's
+/// clip never played and an `AnimationEnd`-only exit never fired.
+#[test]
+fn deserialized_machine_resyncs_once_onto_a_settled_blend_tree() {
+    use crate::animation::{BlendEntry, BlendTree1D, BlendTreeSystem};
+    let mut world = World::new();
+    let e = world.spawn();
+    world.add_component(
+        e,
+        AnimationPlayer::new(vec![loop_clip(), loop_clip(), one_shot_clip()]),
+    );
+    let mut sm = AnimationStateMachine::new("locomotion", 0);
+    sm.add_state("attack", 2);
+    sm.add_transition("attack", "locomotion", vec![TransitionCond::AnimationEnd]);
+    world.add_component(e, sm.clone());
+    let mut tree = BlendTree1D::new(
+        vec![
+            BlendEntry {
+                threshold: 0.0,
+                clip_index: 0,
+            },
+            BlendEntry {
+                threshold: 1.0,
+                clip_index: 1,
+            },
+        ],
+        0.1,
+    );
+    tree.set_param(2.0);
+    world.add_component(e, tree);
+
+    let mut bt = BlendTreeSystem::new();
+    let mut anim = AnimationSystem::new();
+    let mut stm = StateMachineSystem::new();
+    let mut tick = |world: &mut World| {
+        bt.run(world, 0.05);
+        anim.run(world, 0.05);
+        stm.run(world, 0.05);
+    };
+    for _ in 0..6 {
+        tick(&mut world);
+    }
+    assert_eq!(world.get::<AnimationPlayer>(e).unwrap().current_clip, 1);
+
+    // "Paste" a saved machine whose current state is `attack`.
+    let mut saved = sm;
+    saved.current = "attack".into();
+    let text = ron::to_string(&saved).unwrap();
+    let loaded: AnimationStateMachine = ron::from_str(&text).unwrap();
+    world.add_component(e, loaded);
+
+    let mut saw_attack_clip = false;
+    for _ in 0..10 {
+        tick(&mut world);
+        saw_attack_clip |= world.get::<AnimationPlayer>(e).unwrap().current_clip == 2;
+    }
+    assert!(saw_attack_clip, "the loaded state's clip never played");
+    assert_eq!(
+        world.get::<AnimationStateMachine>(e).unwrap().current,
+        "locomotion",
+        "attack's AnimationEnd exit never fired"
+    );
+}
+
+/// The runtime resync flag is not part of the machine's value: a serde round trip right after
+/// `set_current_state` must still compare equal.
+#[test]
+fn round_trip_after_set_current_state_is_equal() {
+    let mut sm = AnimationStateMachine::new("idle", 0);
+    sm.add_state("run", 1);
+    assert!(sm.set_current_state("run"));
+    let back: AnimationStateMachine = ron::from_str(&ron::to_string(&sm).unwrap()).unwrap();
+    assert_eq!(sm, back);
+}

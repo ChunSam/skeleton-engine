@@ -79,6 +79,11 @@ pub struct AnimState {
 /// behaviour, do not attach both `AnimationStateMachine` and `BlendTree1D` to the
 /// same entity simultaneously.
 ///
+/// Between state changes the blend tree owns the clip: while a non-empty `BlendTree1D` is
+/// present the machine re-points the player at its state's clip only on a transition or an
+/// explicit `set_current_state` / `set_state_clip` (once, after any in-flight crossfade). After
+/// that the tree does not re-assert its clip until its target changes (`last_clip` dedup).
+///
 /// # Example
 /// ```rust,ignore
 /// let mut sm = AnimationStateMachine::new("idle", 0);
@@ -97,6 +102,33 @@ pub struct AnimationStateMachine {
     states: HashMap<String, AnimState>,
     current: String,
     params: HashMap<String, AnimParam>,
+    /// Set when the active state (or its clip) changed by an explicit call —
+    /// `set_current_state` / `set_state_clip` — rather than a transition. `StateMachineSystem`
+    /// re-points the player once and clears it. On an entity a `BlendTree1D` co-drives, this is
+    /// the *only* time the machine resyncs, so the tree keeps the clip otherwise.
+    ///
+    /// A deserialized machine starts with it set (`ResyncFlag::pending`), so a machine loaded or
+    /// pasted onto an entity resyncs once even where a blend tree has settled on another clip.
+    #[serde(skip, default = "ResyncFlag::pending")]
+    state_changed: ResyncFlag,
+}
+
+/// Runtime-only "resync owed" flag. Its `PartialEq` is always `true`: the flag is scheduling
+/// state, not part of the machine's value, so a serde round trip (which cannot carry it)
+/// still compares equal.
+#[derive(Debug, Clone, Copy, Default)]
+struct ResyncFlag(bool);
+
+impl ResyncFlag {
+    fn pending() -> Self {
+        Self(true)
+    }
+}
+
+impl PartialEq for ResyncFlag {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl AnimationStateMachine {
@@ -115,6 +147,7 @@ impl AnimationStateMachine {
             states,
             current: initial_state,
             params: HashMap::new(),
+            state_changed: ResyncFlag(false),
         }
     }
 
@@ -301,6 +334,7 @@ impl AnimationStateMachine {
     pub fn set_current_state(&mut self, name: &str) -> bool {
         if self.states.contains_key(name) {
             self.current = name.to_string();
+            self.state_changed = ResyncFlag(true);
             true
         } else {
             false
@@ -311,6 +345,9 @@ impl AnimationStateMachine {
     pub fn set_state_clip(&mut self, name: &str, clip_index: usize) -> bool {
         if let Some(state) = self.states.get_mut(name) {
             state.clip_index = clip_index;
+            if name == self.current {
+                self.state_changed = ResyncFlag(true);
+            }
             true
         } else {
             false
@@ -512,13 +549,21 @@ impl System for StateMachineSystem {
                 if let Some(sm) = world.get_mut::<AnimationStateMachine>(entity) {
                     sm.current = next_state;
                     sm.consume_triggers();
+                    // The transition plays its clip below — no explicit resync is owed.
+                    sm.state_changed = ResyncFlag(false);
                 }
                 if let Some(player) = world.get_mut::<AnimationPlayer>(entity) {
-                    if crossfade_dur > 0.0 {
-                        player.play_with_crossfade(clip_index, crossfade_dur);
-                    } else if self_transition {
+                    // Entering a state whose clip is the one already shown — a self-transition,
+                    // or a different state sharing the clip — must restart it. Both `play` and
+                    // `play_with_crossfade` no-op on the current clip, and that early return sat
+                    // in front of this branch on the crossfaded path, so `attack → attack` with a
+                    // fade froze on its last frame and re-fired every frame. The restart is
+                    // instant: there is no other clip to fade from.
+                    if self_transition || player.current_clip == clip_index {
                         player.current_clip = clip_index;
                         player.restart();
+                    } else if crossfade_dur > 0.0 {
+                        player.play_with_crossfade(clip_index, crossfade_dur);
                     } else {
                         player.play(clip_index);
                     }
@@ -534,14 +579,40 @@ impl System for StateMachineSystem {
                 // could never fire again, because the player was still finishing a different
                 // clip. Re-point the player whenever the two disagree and no crossfade is in
                 // flight. A no-op in the overwhelmingly common case where they already agree.
-                let want = world
-                    .get::<AnimationStateMachine>(entity)
-                    .and_then(|sm| sm.states.get(&sm.current).map(|s| s.clip_index));
-                if let Some(want) = want {
-                    if let Some(player) = world.get_mut::<AnimationPlayer>(entity) {
-                        if player.current_clip != want && player.crossfade.is_none() {
+                //
+                // When a non-empty `BlendTree1D` co-drives the player, the tree owns the clip
+                // between state changes: resyncing every frame reverted each tree crossfade the
+                // frame it ended — the tree, having recorded the request in `last_clip`, never
+                // re-asked. There the resync runs only after an explicit state change
+                // (`state_changed`), once, so `set_current_state` still starts the new clip.
+                let tree_drives = world
+                    .get::<crate::animation::BlendTree1D>(entity)
+                    .is_some_and(|t| !t.entries.is_empty());
+                let Some((want, explicit)) =
+                    world.get::<AnimationStateMachine>(entity).and_then(|sm| {
+                        let clip = sm.states.get(&sm.current)?.clip_index;
+                        Some((clip, sm.state_changed.0))
+                    })
+                else {
+                    continue;
+                };
+                if tree_drives && !explicit {
+                    continue;
+                }
+                let settled = match world.get_mut::<AnimationPlayer>(entity) {
+                    Some(player) if player.crossfade.is_none() => {
+                        if player.current_clip != want {
                             player.play(want);
                         }
+                        true
+                    }
+                    // A crossfade is in flight: keep the request until it settles.
+                    Some(_) => false,
+                    None => true,
+                };
+                if settled {
+                    if let Some(sm) = world.get_mut::<AnimationStateMachine>(entity) {
+                        sm.state_changed = ResyncFlag(false);
                     }
                 }
             }

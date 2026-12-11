@@ -26,6 +26,12 @@ pub struct BlendEntry {
 /// `AnimationStateMachine` and `BlendTree1D` to the same entity simultaneously
 /// unless that interruption behaviour is desired.
 ///
+/// Between state changes the tree owns the clip — the state machine does not revert a
+/// tree-selected clip back to its state's clip; it re-points the player only on a transition
+/// or an explicit `set_current_state` / `set_state_clip`. After a transition the tree stays quiet
+/// until its target clip changes, so the state's clip remains until `param` crosses a
+/// threshold.
+///
 /// # Example
 /// ```rust,ignore
 /// let tree = BlendTree1D::new(

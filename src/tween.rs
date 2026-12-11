@@ -302,6 +302,13 @@ impl TweenSequence {
         if self.segments.is_empty() || self.done {
             return self.value();
         }
+        // NaN `dt` never satisfied the `dt <= 0.0` exit and `+inf` never shrinks, so a looping
+        // sequence spun forever on either. NaN advances nothing; `+inf` saturates and is cut
+        // down to one cycle at the first wrap below.
+        if dt.is_nan() {
+            dt = 0.0;
+        }
+        dt = dt.min(f32::MAX);
 
         // Drive the current segment, carrying leftover dt into subsequent segments.
         //
@@ -314,7 +321,11 @@ impl TweenSequence {
             let seg = &mut self.segments[self.current];
 
             // Compute how much time is left in this segment.
-            let remaining = seg.timer.duration() - seg.timer.elapsed();
+            //
+            // Floored at 0: a negative-duration segment gave a negative `remaining`, and
+            // `dt -= remaining` then GREW `dt` — with a positive segment resetting
+            // `zero_crossings` every lap, the loop never ended.
+            let remaining = (seg.timer.duration() - seg.timer.elapsed()).max(0.0);
             if dt < remaining {
                 // Segment won't finish this tick.
                 seg.timer.tick(dt);
@@ -339,6 +350,16 @@ impl TweenSequence {
                         s.reset();
                     }
                     self.current = 0;
+                    // Skip whole cycles at once. Without this a huge `dt` (≳ 1.7e7 with 1 s
+                    // segments) stopped shrinking under `dt -= remaining` and never exited.
+                    let cycle: f32 = self
+                        .segments
+                        .iter()
+                        .map(|s| s.timer.duration().max(0.0))
+                        .sum();
+                    if cycle > 0.0 && dt >= cycle {
+                        dt %= cycle;
+                    }
                 } else {
                     self.done = true;
                     break;
@@ -428,6 +449,60 @@ impl Default for TweenSequence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bounded(name: &str, f: impl FnOnce()) {
+        crate::test_util::bounded(module_path!(), name, f)
+    }
+
+    /// A looping sequence spun forever on NaN `dt` (`dt -= remaining` stays NaN and
+    /// `NaN <= 0.0` never exits) and on a huge `dt` (`dt -= 1.0` no longer changes it).
+    #[test]
+    fn looping_sequence_exits_on_nan_and_huge_dt() {
+        bounded("looping_sequence_exits_on_nan_and_huge_dt", || {
+            let mk = || {
+                TweenSequence::new()
+                    .then(0.0, 1.0, 1.0, Easing::Linear)
+                    .then(1.0, 0.0, 1.0, Easing::Linear)
+                    .looping(true)
+            };
+            let mut s = mk();
+            s.tick(0.25);
+            assert!(
+                (s.tick(f32::NAN) - 0.25).abs() < 1e-6,
+                "NaN dt advances nothing"
+            );
+            let mut s2 = mk();
+            assert!(s2.tick(1.0e9).is_finite());
+            let mut s3 = mk();
+            assert!(s3.tick(f32::INFINITY).is_finite());
+            // A whole number of cycles lands back at the start.
+            let mut s4 = mk();
+            assert!((s4.tick(2.0 * 1000.0 + 0.5) - 0.5).abs() < 1e-3);
+        });
+    }
+
+    /// A negative-duration segment has negative `remaining`, so `dt -= remaining` *grew*
+    /// `dt`; mixed with a positive segment the counter guard reset every lap and it never ended.
+    #[test]
+    fn negative_segment_does_not_grow_dt() {
+        bounded("negative_segment_does_not_grow_dt", || {
+            let mut s = TweenSequence::new()
+                .then(0.0, 1.0, 1.0, Easing::Linear)
+                .then(1.0, 0.0, -1.0, Easing::Linear)
+                .looping(true);
+            assert!(s.tick(1.5).is_finite());
+            // Non-looping, so no cycle cut can mask it: the negative segment must not hand
+            // its "time" to the next one. 1.5 s = 1 s + 0 s + 0.5 s into the third segment.
+            let mut n = TweenSequence::new()
+                .then(0.0, 1.0, 1.0, Easing::Linear)
+                .then(1.0, 0.0, -1.0, Easing::Linear)
+                .then(0.0, 1.0, 1.0, Easing::Linear);
+            assert!(
+                (n.tick(1.5) - 0.5).abs() < 1e-5,
+                "dt grew across the negative segment"
+            );
+        });
+    }
 
     #[test]
     fn linear_midpoint() {
