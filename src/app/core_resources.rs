@@ -36,6 +36,11 @@ pub(super) fn insert_core_resources(world: &mut World) {
     world.insert_resource(SceneChange::default());
     world.insert_resource(AssetServer::new());
     world.insert_resource(crate::scripting::ScriptRegistry::default());
+    // Scene state, not session state: a coroutine is a scene's scripted sequence, so a reset
+    // starts the new scene with an *empty* runner rather than carrying the old one over. It is
+    // inserted here (not registered persistent) so `CoroutineSystem` keeps working after a
+    // reset and `resource_mut::<CoroutineRunner>()` is always present.
+    world.insert_resource(crate::coroutine::CoroutineRunner::new());
     world.insert_resource(LoadProgress::default());
     world.insert_resource(PanickedSystems::default());
     world.insert_resource(crate::prefab::SerdeComponentRegistry::default());

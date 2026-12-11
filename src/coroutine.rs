@@ -25,8 +25,10 @@
 //! ```
 //!
 //! Register [`CoroutineSystem`] with `app.add_system(CoroutineSystem)` to drive coroutines
-//! each frame. Insert [`CoroutineRunner`] into the world before use with
-//! `app.world.insert_resource(CoroutineRunner::new())`.
+//! each frame. `App::new` inserts an empty [`CoroutineRunner`], and every scene reset replaces
+//! it with a fresh empty one — coroutines are scene state, so a running sequence does not
+//! follow the player into the next scene. A bare [`World`] (as in this example) needs
+//! `world.insert_resource(CoroutineRunner::new())` first.
 //!
 //! ## Borrow safety
 //!

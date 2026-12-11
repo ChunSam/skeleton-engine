@@ -467,6 +467,32 @@ mod tests {
     /// enter must not replace it with the default. Regression: it used to, so every `Scene`-based
     /// game lost its `clear_color` and headless capture used 1280x720 instead of the game's size.
     #[test]
+    fn coroutine_runner_is_fresh_after_a_scene_reset() {
+        use crate::coroutine::{Coroutine, CoroutineRunner, CoroutineSystem};
+        use crate::ecs::System;
+        let mut app = App::new();
+        app.world
+            .resource_mut::<CoroutineRunner>()
+            .expect("App::new must provide a CoroutineRunner")
+            .start(Coroutine::new().wait(100.0));
+
+        app.reload_scene();
+
+        let runner = app
+            .world
+            .resource_mut::<CoroutineRunner>()
+            .expect("CoroutineRunner must exist after a scene reset");
+        assert_eq!(runner.active_count(), 0, "old scene's coroutine leaked");
+        let hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let h = hit.clone();
+        runner.start(
+            Coroutine::new().run(move |_| h.store(true, std::sync::atomic::Ordering::SeqCst)),
+        );
+        CoroutineSystem.run(&mut app.world, 0.016);
+        assert!(hit.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
     fn window_config_survives_a_scene_reset() {
         let mut app = App::new();
         app.world.insert_resource(WindowConfig {

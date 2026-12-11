@@ -111,6 +111,8 @@ pub struct DialogueTree {
     template: DialogueBox,
     /// Node ids in declaration order (id of `lines[i]` is `node_ids[i]`).
     node_ids: Vec<String>,
+    /// Authoring problems that do not stop the tree from loading (see [`warnings`](Self::warnings)).
+    warnings: Vec<String>,
 }
 
 impl DialogueTree {
@@ -199,10 +201,15 @@ impl DialogueTree {
             dbox = dbox.with_choices(i, choices);
         }
 
-        let node_ids = def.nodes.iter().map(|n| n.id.clone()).collect();
+        let node_ids: Vec<String> = def.nodes.iter().map(|n| n.id.clone()).collect();
+        let warnings = lint_flow(&def.nodes, &id_to_index);
+        for w in &warnings {
+            log::warn!("dialogue tree: {w}");
+        }
         Ok(DialogueTree {
             template: dbox,
             node_ids,
+            warnings,
         })
     }
 
@@ -224,6 +231,85 @@ impl DialogueTree {
     pub fn node_ids(&self) -> &[String] {
         &self.node_ids
     }
+
+    /// Flow problems found at load time — each is also logged at `warn` level. They do not stop
+    /// the tree from loading (a deliberate layout may trigger one):
+    ///
+    /// - **unreachable node** — no path from the first node reaches it;
+    /// - **fall-through into a sibling branch** — a branch target with no ungated choice runs
+    ///   off its end into another target of the *same* choice set (usually a missing
+    ///   `goto` to the reconvergence node).
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+}
+
+/// Whether advancing past node `n` can fall through to the next node: true unless it carries at
+/// least one ungated choice (an ungated choice always blocks `advance`).
+fn can_fall_through(n: &NodeDef) -> bool {
+    !n.choices
+        .iter()
+        .any(|c| c.cond.is_none() && c.cond_all.is_empty() && c.cond_any.is_empty())
+}
+
+/// Load-time flow checks; see [`DialogueTree::warnings`]. Gotos are already validated.
+fn lint_flow(nodes: &[NodeDef], id_to_index: &HashMap<String, usize>) -> Vec<String> {
+    let n = nodes.len();
+    let targets = |node: &NodeDef| -> Vec<usize> {
+        node.choices
+            .iter()
+            .filter_map(|c| id_to_index.get(&c.goto).copied())
+            .collect()
+    };
+    let mut warnings = Vec::new();
+
+    // Fall-through into a sibling branch.
+    for (j, node) in nodes.iter().enumerate() {
+        let branch = targets(node);
+        if branch.len() < 2 {
+            continue;
+        }
+        for &t in &branch {
+            let mut k = t;
+            for _ in 0..n {
+                if !can_fall_through(&nodes[k]) || k + 1 >= n {
+                    break;
+                }
+                let next = k + 1;
+                if next != t && branch.contains(&next) {
+                    warnings.push(format!(
+                        "node '{}' (a branch of '{}') falls through into sibling branch '{}' — \
+                         add a choice that jumps past it",
+                        nodes[k].id, nodes[j].id, nodes[next].id
+                    ));
+                    break;
+                }
+                k = next;
+            }
+        }
+    }
+
+    // Reachability from the first node.
+    let mut seen = vec![false; n];
+    let mut stack = vec![0usize];
+    while let Some(i) = stack.pop() {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        stack.extend(targets(&nodes[i]));
+        if can_fall_through(&nodes[i]) && i + 1 < n {
+            stack.push(i + 1);
+        }
+    }
+    for (i, reached) in seen.iter().enumerate() {
+        if !reached {
+            warnings.push(format!(
+                "node '{}' is unreachable from the first node",
+                nodes[i].id
+            ));
+        }
+    }
+    warnings
 }
 
 // ── DialogueRegistry ─────────────────────────────────────────────────────────
@@ -358,9 +444,9 @@ mod tests {
     fn localized_tree_builds_localized_box() {
         let tree = DialogueTree::from_ron_str(LOCALIZED_RON).expect("parse");
         let b = tree.to_box();
-        assert!(
-            b.lines.is_empty(),
-            "localized box starts with empty lines (resolved at runtime)"
+        assert_eq!(
+            b.lines, b.line_keys,
+            "localized box starts with its keys as placeholder lines (resolved at runtime)"
         );
         assert_eq!(
             b.line_keys,
@@ -541,5 +627,66 @@ mod tests {
         assert_eq!(b.lines.len(), 4);
         assert!(reg.box_of("missing").is_none());
         assert_eq!(reg.names(), vec!["merchant"]);
+    }
+
+    #[test]
+    fn branch_falling_into_sibling_branch_is_reported() {
+        // "buy" forgot its `goto: "bye"`, so finishing it plays "dark" too.
+        let ron = r#"(
+            speaker: "M",
+            nodes: [
+                (id: "ask",  line: "?", choices: [(text: "a", goto: "buy"), (text: "b", goto: "dark")]),
+                (id: "buy",  line: "bought"),
+                (id: "dark", line: "dark"),
+            ],
+        )"#;
+        let tree = DialogueTree::from_ron_str(ron).expect("still loads");
+        assert!(
+            tree.warnings()
+                .iter()
+                .any(|w| w.contains("'buy'") && w.contains("sibling branch 'dark'")),
+            "fall-through not reported: {:?}",
+            tree.warnings()
+        );
+    }
+
+    #[test]
+    fn unreachable_node_is_reported() {
+        let ron = r#"(
+            speaker: "M",
+            nodes: [
+                (id: "a", line: "a", choices: [(text: "end", goto: "c")]),
+                (id: "orphan", line: "never"),
+                (id: "c", line: "c"),
+            ],
+        )"#;
+        let tree = DialogueTree::from_ron_str(ron).expect("still loads");
+        assert_eq!(
+            tree.warnings(),
+            ["node 'orphan' is unreachable from the first node"]
+        );
+    }
+
+    #[test]
+    fn well_formed_trees_have_no_flow_warnings() {
+        for ron in [LITERAL_RON, LOCALIZED_RON] {
+            let tree = DialogueTree::from_ron_str(ron).unwrap();
+            assert!(tree.warnings().is_empty(), "{:?}", tree.warnings());
+        }
+        // The module-doc example: two branches reconverging on "bye".
+        let doc = r#"(
+            speaker: "M",
+            nodes: [
+                (id: "intro", line: "i"),
+                (id: "ask",  line: "?", choices: [(text: "b", goto: "buy"), (text: "d", goto: "dark")]),
+                (id: "buy",  line: "b", choices: [(text: "go", goto: "bye")]),
+                (id: "dark", line: "d", choices: [(text: "go", goto: "bye")]),
+                (id: "bye",  line: "bye"),
+            ],
+        )"#;
+        assert!(DialogueTree::from_ron_str(doc)
+            .unwrap()
+            .warnings()
+            .is_empty());
     }
 }

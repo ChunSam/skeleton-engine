@@ -209,8 +209,11 @@ impl DialogueBox {
 
     /// Creates a *localized* dialogue box: `speaker_key` + `line_keys` are translation keys
     /// resolved against a [`LocaleResource`] each frame by [`DialogueSystem`](crate::DialogueSystem)
-    /// (or manually via [`resolve`](Self::resolve)). [`lines`](Self::lines)/[`speaker`](Self::speaker)
-    /// start empty and are filled on the first resolve, so switching locale live retranslates the box.
+    /// (or manually via [`resolve`](Self::resolve)). Until the first resolve,
+    /// [`lines`](Self::lines)/[`speaker`](Self::speaker) hold the *keys themselves* as
+    /// placeholders — so the box has its real line count (it is not `is_finished()` before it has
+    /// been translated) and, with no [`LocaleResource`] at all, shows the keys rather than
+    /// nothing. Switching locale live retranslates the box.
     ///
     /// ```
     /// use engine::DialogueBox;
@@ -222,13 +225,15 @@ impl DialogueBox {
         speaker_key: impl Into<String>,
         line_keys: impl IntoIterator<Item = S>,
     ) -> Self {
+        let line_keys: Vec<String> = line_keys.into_iter().map(Into::into).collect();
+        let speaker_key: String = speaker_key.into();
         Self {
-            speaker: String::new(),
-            lines: Vec::new(),
+            speaker: speaker_key.clone(),
+            lines: line_keys.clone(),
             current: 0,
             chars_per_sec: 28.0,
-            line_keys: line_keys.into_iter().map(Into::into).collect(),
-            speaker_key: Some(speaker_key.into()),
+            line_keys,
+            speaker_key: Some(speaker_key),
             choices: Vec::new(),
             elapsed: 0.0,
             full: false,
@@ -403,7 +408,22 @@ impl DialogueBox {
     ///
     /// For condition-gated choices use [`choose_visible`](Self::choose_visible) /
     /// [`dialogue::choose`](crate::dialogue::choose).
+    ///
+    /// ⚠️ `DialogueSystem` numbers the *visible* (condition-passing) choices on screen. On a line
+    /// that mixes gated and ungated choices, `i` here counts only the ungated ones, so it can
+    /// name a different choice than the on-screen number; this logs a warning when that can
+    /// happen. Use [`dialogue::choose`](crate::dialogue::choose) on such lines.
     pub fn choose(&mut self, i: usize) {
+        if self
+            .pending_choices_raw()
+            .is_some_and(|cs| cs.iter().any(|c| !c.is_unconditional()))
+        {
+            log::warn!(
+                "DialogueBox::choose({i}) on a line with condition-gated choices: the index \
+                 counts ungated choices only and may not match the on-screen number — use \
+                 dialogue::choose / choose_visible"
+            );
+        }
         let goto = match self.pending_choices().and_then(|cs| cs.into_iter().nth(i)) {
             Some(choice) => choice.goto,
             None => return,

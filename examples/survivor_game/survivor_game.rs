@@ -500,9 +500,10 @@ impl System for PlayerSystem {
                 return;
             };
             s.fire_timer.tick(dt);
-            s.fire_timer.just_finished()
+            // A hitch that spans several fire periods owes several shots, not one.
+            s.fire_timer.times_finished()
         };
-        if !fire {
+        if fire == 0 {
             return;
         }
         let nearest = world
@@ -519,7 +520,9 @@ impl System for PlayerSystem {
         if dir == Vec2::ZERO {
             return;
         }
-        fire_bullet(world, pos, dir);
+        for _ in 0..fire {
+            fire_bullet(world, pos, dir);
+        }
     }
 
     fn name(&self) -> &'static str {

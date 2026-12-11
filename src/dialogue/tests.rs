@@ -83,9 +83,9 @@ const LOCALE_SAMPLE: &str = r#"
 fn localized_box_resolves_then_reresolves_on_locale_switch() {
     let mut locale = LocaleResource::from_ron_str(LOCALE_SAMPLE).unwrap();
     let mut d = DialogueBox::localized("npc.guide", ["intro.welcome", "intro.continue"]);
-    // Keys are stored separately; display text starts empty until the first resolve.
-    assert!(d.lines.is_empty());
-    assert!(d.speaker.is_empty());
+    // Before the first resolve the keys stand in as placeholders (so the box is not finished).
+    assert_eq!(d.lines, vec!["intro.welcome", "intro.continue"]);
+    assert_eq!(d.speaker, "npc.guide");
 
     d.resolve(&locale);
     assert_eq!(d.speaker, "Guide");
@@ -789,4 +789,105 @@ fn multi_term_gates_are_not_unconditional() {
     let mut vars = DialogueVars::new();
     vars.set_int("gold", 10);
     assert_eq!(d.visible_choices(&vars).len(), 2, "vars-aware sees both");
+}
+
+#[test]
+fn localized_box_is_not_finished_before_its_first_resolve() {
+    let d = DialogueBox::localized("npc.guide", ["intro.welcome", "intro.continue"]);
+    assert!(
+        !d.is_finished(),
+        "a fresh localized box reported finished before any localisation pass"
+    );
+    assert_eq!(d.current_line(), Some("intro.welcome"));
+}
+
+/// Group 7 row "choice numbering" — reproduction. On a mixed line whose gated choice passes, the
+/// screen shows `1. secret  2. normal` (visible order) while plain `choose(i)` indexes ungated
+/// choices only. The filed claim ("`choose(i)` indexes all of them") is inaccurate; the mismatch
+/// is real but narrower, and the ungated-only contract is pinned by
+/// `pending_choices_exposes_only_unconditional_subset`. Kept as a contract test; `choose` now
+/// warns on such lines, and `dialogue::choose` matches the screen.
+#[test]
+fn plain_choose_index_differs_from_screen_number_on_mixed_line() {
+    let mk = || {
+        DialogueBox::new("NPC", ["pick", "secret", "normal"])
+            .with_chars_per_sec(0.0)
+            .with_choices(
+                0,
+                [
+                    DialogueChoice::new("secret", 1).when(DialogueCond::new(
+                        "vip",
+                        DialogueOp::Eq,
+                        DialogueValue::Bool(true),
+                    )),
+                    DialogueChoice::new("normal", 2),
+                ],
+            )
+    };
+    let mut vars = DialogueVars::new();
+    vars.set_bool("vip", true);
+    let d = mk();
+    let screen: Vec<&str> = d
+        .visible_choices(&vars)
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect();
+    assert_eq!(screen, ["secret", "normal"]); // what DialogueSystem numbers 1, 2
+    let mut plain = mk();
+    plain.choose(0); // "1" on screen is "secret" …
+    assert_eq!(plain.current, 2, "… but plain choose(0) takes \"normal\"");
+    let mut aware = mk();
+    aware.choose_visible(0, &vars);
+    assert_eq!(aware.current, 1, "choose_visible(0) matches the screen");
+}
+
+#[test]
+fn numeric_eq_agrees_with_ordering_across_int_and_float() {
+    let mut vars = DialogueVars::new();
+    vars.set_int("gold", 10);
+    let c = |op| DialogueCond::new("gold", op, DialogueValue::Float(10.0)).eval(&vars);
+    assert!(c(DialogueOp::Ge) && c(DialogueOp::Le));
+    assert!(
+        c(DialogueOp::Eq),
+        "Int(10) == Float(10.0) must hold when Ge and Le do"
+    );
+    assert!(!c(DialogueOp::Ne));
+    // Non-numeric types still compare by variant.
+    vars.set_bool("flag", true);
+    assert!(!DialogueCond::new("flag", DialogueOp::Eq, DialogueValue::Int(1)).eval(&vars));
+}
+
+#[test]
+fn int_eq_stays_exact_beyond_f64_precision() {
+    let mut vars = DialogueVars::new();
+    vars.set_int("n", 9_007_199_254_740_993);
+    let c = |op, v| DialogueCond::new("n", op, DialogueValue::Int(v)).eval(&vars);
+    assert!(
+        !c(DialogueOp::Eq, 9_007_199_254_740_992),
+        "2^53 and 2^53+1 compared equal"
+    );
+    assert!(c(DialogueOp::Ne, 9_007_199_254_740_992));
+    assert!(c(DialogueOp::Eq, 9_007_199_254_740_993));
+    assert!(
+        c(DialogueOp::Gt, 9_007_199_254_740_992),
+        "ordering lost precision too"
+    );
+    assert!(!c(DialogueOp::Le, 9_007_199_254_740_992));
+}
+
+#[test]
+fn mixed_int_float_eq_is_exact() {
+    let mut vars = DialogueVars::new();
+    vars.set_int("n", 16_777_217); // 2^24 + 1: not representable in f32
+    let c = |op, v| DialogueCond::new("n", op, DialogueValue::Float(v)).eval(&vars);
+    assert!(
+        !c(DialogueOp::Eq, 16_777_216.0),
+        "int rounded to the float's value"
+    );
+    assert!(c(DialogueOp::Gt, 16_777_216.0));
+    vars.set_int("n", 3);
+    let c = |op, v| DialogueCond::new("n", op, DialogueValue::Float(v)).eval(&vars);
+    assert!(c(DialogueOp::Eq, 3.0));
+    assert!(!c(DialogueOp::Eq, 3.5));
+    assert!(c(DialogueOp::Lt, 3.5));
 }
