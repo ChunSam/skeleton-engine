@@ -15,8 +15,10 @@ prose-sweep, sabotage-check, session-cleanup, and subsystem-review.
 Automatic discovery remains enabled; cleanup still requires a cleanup request
 and does not expand its scope to unrelated caches.
 
-The local `.claude/skills/` originals are preserved and ignored by Git. Changes
-to Codex skills are maintained in `.agents/skills/`; copies do not synchronize.
+`.agents/skills/` is now the only copy: the old Git-ignored `.claude/skills/`
+originals are gone. A Claude session can see the same skills through a local,
+Git-ignored link `.claude/skills -> ../.agents/skills`; it is not tracked, so a
+fresh clone has to recreate it.
 Historical notes mention Claude hooks, but no hook settings/scripts were found
 in the current project inventory. No equivalent automatic hook is claimed.
 The verification scripts and CI remain the enforcement mechanisms.
