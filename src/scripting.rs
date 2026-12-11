@@ -26,7 +26,27 @@ pub struct ScriptRunner {
     pub script: Handle<ScriptAsset>,
     pub(crate) scope: Scope<'static>,
     pub(crate) started: bool,
+    /// `ScriptAsset::revision` the runner started against; a hot reload changes it.
+    pub(crate) started_revision: u64,
+    /// Scope length after the top level ran: the 5 transform vars plus the top level's own
+    /// `let`/`const` bindings, which persist for the callbacks. Per-frame rewinds stop here.
+    pub(crate) top_len: usize,
+    /// Revision whose failed start has already been warned about (one warning per revision).
+    pub(crate) warned_revision: u64,
+    /// Which callbacks the started revision defines.
+    pub(crate) callbacks: execution::Callbacks,
+    /// Revision `callbacks` was discovered for (independent of whether the start succeeded).
+    pub(crate) callbacks_revision: u64,
+    /// Callback discoveries so far (test observability).
+    #[cfg(test)]
+    pub(crate) discoveries: u32,
+    /// Start-failure warnings logged so far (test observability).
+    #[cfg(test)]
+    pub(crate) start_warnings: u32,
 }
+
+/// The transform transport variables pushed by [`ScriptRunner::new`].
+pub(crate) const TRANSFORM_VARS: usize = 5;
 
 impl ScriptRunner {
     pub fn new(script: Handle<ScriptAsset>) -> Self {
@@ -40,10 +60,21 @@ impl ScriptRunner {
             script,
             scope,
             started: false,
+            started_revision: 0,
+            top_len: TRANSFORM_VARS,
+            warned_revision: 0,
+            callbacks: execution::Callbacks::default(),
+            callbacks_revision: 0,
+            #[cfg(test)]
+            discoveries: 0,
+            #[cfg(test)]
+            start_warnings: 0,
         }
     }
 
-    /// Resets the runner so `on_start()` is called again on the next frame (useful after hot reload).
+    /// Resets the runner so the top level and `on_start()` run again on the next frame.
+    ///
+    /// A hot reload of the script does this automatically.
     pub fn reset(&mut self) {
         self.started = false;
     }
@@ -67,8 +98,22 @@ impl ScriptRunner {
 /// Scope variables: `x`, `y`, `rot`, `sx`, `sy`  (read/write Transform)
 ///
 /// Lifecycle:
+/// - top-level statements — run once, on the first frame, before `on_start`. Their `let` and
+///   `const` bindings persist and are visible to `on_start`/`on_update` on every frame.
+///   ⚠️ A top-level `import` is **not** visible inside the callbacks (rhai 1.25 builds fresh
+///   module state for each call); put `import "m" as m;` inside the function that uses it —
+///   the module resolver caches the module, so this costs no reload. Likewise `global::K` for
+///   a top-level `const K` is not available in callbacks (rhai's global-constant table is not
+///   carried across calls); write plain `K`, which the persistent scope provides.
+/// - A top-level `const` named `x`/`y`/`rot`/`sx`/`sy` is a start error (the engine writes
+///   those every frame); a top-level `let` of one of them sets the transform's starting value.
 /// - `fn on_start()` — called once on the first frame (optional)
 /// - `fn on_update(dt)` — called every frame
+///
+/// If the top level or `on_start` raises an error, the start is retried on the next frame and
+/// `on_update` is not called until it succeeds; the failure is warned about once per script
+/// revision, not every frame. A hot reload of the script runs the top level
+/// and `on_start` again.
 ///
 /// ## Additional Script API (Phase 38d)
 ///

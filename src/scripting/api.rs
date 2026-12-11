@@ -51,13 +51,36 @@ impl ScriptingSystem {
             with_ctx_mut(|ctx| ctx.bb_buf.push(BbEntry::Bool(key.to_string(), val)));
         });
 
-        engine.register_fn("bb_set_float", |key: &str, val: f64| {
-            with_ctx_mut(|ctx| ctx.bb_buf.push(BbEntry::Float(key.to_string(), val)));
-        });
+        // The Blackboard stores `f32`/`i32`. A value that does not fit is a script error rather
+        // than a silent wrap (3_000_000_000 → negative) or overflow to infinity. Ordinary f64
+        // precision loss is accepted: it is what storing into an `f32` means.
+        engine.register_fn(
+            "bb_set_float",
+            |key: &str, val: f64| -> Result<(), Box<rhai::EvalAltResult>> {
+                if val.is_finite() && val.abs() > f32::MAX as f64 {
+                    return Err(format!(
+                        "bb_set_float(\"{key}\", {val}): out of f32 range (the Blackboard stores f32)"
+                    )
+                    .into());
+                }
+                with_ctx_mut(|ctx| ctx.bb_buf.push(BbEntry::Float(key.to_string(), val)));
+                Ok(())
+            },
+        );
 
-        engine.register_fn("bb_set_int", |key: &str, val: i64| {
-            with_ctx_mut(|ctx| ctx.bb_buf.push(BbEntry::Int(key.to_string(), val)));
-        });
+        engine.register_fn(
+            "bb_set_int",
+            |key: &str, val: i64| -> Result<(), Box<rhai::EvalAltResult>> {
+                if i32::try_from(val).is_err() {
+                    return Err(format!(
+                        "bb_set_int(\"{key}\", {val}): out of i32 range (the Blackboard stores i32)"
+                    )
+                    .into());
+                }
+                with_ctx_mut(|ctx| ctx.bb_buf.push(BbEntry::Int(key.to_string(), val)));
+                Ok(())
+            },
+        );
 
         engine.register_fn("bb_get_bool", |key: &str| -> bool {
             with_ctx(|ctx| match ctx.bb_snap.get(key) {

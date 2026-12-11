@@ -45,15 +45,6 @@ impl DialogueValue {
         }
     }
 
-    /// Numeric view for ordered comparisons (`Int`/`Float` only).
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            DialogueValue::Int(i) => Some(*i as f64),
-            DialogueValue::Float(f) => Some(*f as f64),
-            _ => None,
-        }
-    }
-
     /// Returns the bool if this is a [`DialogueValue::Bool`].
     pub fn as_bool(&self) -> Option<bool> {
         match self {
@@ -137,18 +128,26 @@ impl DialogueCond {
             .cloned()
             .unwrap_or_else(|| self.value.zero_like());
         match self.op {
-            DialogueOp::Eq => actual == self.value,
-            DialogueOp::Ne => actual != self.value,
+            // Numeric operands compare by exact value (Int vs Int as integers; Int vs Float
+            // without rounding the integer), so `Int(10)` vs `Float(10.0)` is `Eq` exactly when
+            // it is both `Ge` and `Le`. Other types compare by variant.
+            DialogueOp::Eq | DialogueOp::Ne => {
+                let equal = match numeric_cmp(&actual, &self.value) {
+                    Some(o) => o == std::cmp::Ordering::Equal,
+                    None if is_numeric(&actual) && is_numeric(&self.value) => false, // NaN
+                    None => actual == self.value,
+                };
+                equal == (self.op == DialogueOp::Eq)
+            }
             DialogueOp::Gt | DialogueOp::Lt | DialogueOp::Ge | DialogueOp::Le => {
-                match (actual.as_f64(), self.value.as_f64()) {
-                    (Some(a), Some(b)) => match self.op {
-                        DialogueOp::Gt => a > b,
-                        DialogueOp::Lt => a < b,
-                        DialogueOp::Ge => a >= b,
-                        DialogueOp::Le => a <= b,
-                        _ => unreachable!(),
-                    },
-                    _ => false, // non-numeric operand → ordered comparison is undefined
+                use std::cmp::Ordering::{Greater, Less};
+                // Non-numeric operand (or NaN) → ordered comparison is undefined → false.
+                match (self.op, numeric_cmp(&actual, &self.value)) {
+                    (DialogueOp::Gt, Some(o)) => o == Greater,
+                    (DialogueOp::Lt, Some(o)) => o == Less,
+                    (DialogueOp::Ge, Some(o)) => o != Less,
+                    (DialogueOp::Le, Some(o)) => o != Greater,
+                    _ => false,
                 }
             }
         }
@@ -292,6 +291,42 @@ impl DialogueVars {
     pub fn is_empty(&self) -> bool {
         self.vars.is_empty()
     }
+}
+
+fn is_numeric(v: &DialogueValue) -> bool {
+    matches!(v, DialogueValue::Int(_) | DialogueValue::Float(_))
+}
+
+/// Exact ordering of two numeric values; `None` for a non-numeric operand or NaN.
+fn numeric_cmp(a: &DialogueValue, b: &DialogueValue) -> Option<std::cmp::Ordering> {
+    use DialogueValue::{Float, Int};
+    match (a, b) {
+        (Int(x), Int(y)) => Some(x.cmp(y)),
+        (Float(x), Float(y)) => x.partial_cmp(y),
+        (Int(i), Float(f)) => int_cmp_float(*i, *f as f64),
+        (Float(f), Int(i)) => int_cmp_float(*i, *f as f64).map(std::cmp::Ordering::reverse),
+        _ => None,
+    }
+}
+
+/// Compares an `i64` with a float without converting the integer (which would round above 2^53).
+fn int_cmp_float(i: i64, f: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    if f.is_nan() {
+        return None;
+    }
+    if f >= 9_223_372_036_854_775_808.0 {
+        return Some(Less); // ≥ 2^63 exceeds every i64
+    }
+    if f < -9_223_372_036_854_775_808.0 {
+        return Some(Greater);
+    }
+    let t = f.trunc();
+    Some(match i.cmp(&(t as i64)) {
+        Equal if f > t => Less,
+        Equal if f < t => Greater,
+        o => o,
+    })
 }
 
 #[cfg(test)]

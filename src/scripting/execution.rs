@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use rhai::{Engine, EvalAltResult, Scope};
+use rhai::{CallFnOptions, Engine, EvalAltResult, Scope};
 
 use super::ScriptRegistry;
 use crate::behavior::Blackboard;
@@ -35,8 +35,9 @@ impl System for ScriptingSystem {
 
         for entity in entities {
             // Read script handle id + started flag
-            let (script_id, is_started) = match world.get::<ScriptRunner>(entity) {
-                Some(r) => (r.script.id(), r.started),
+            let (script_id, was_started, started_revision) = match world.get::<ScriptRunner>(entity)
+            {
+                Some(r) => (r.script.id(), r.started, r.started_revision),
                 None => continue,
             };
 
@@ -55,14 +56,16 @@ impl System for ScriptingSystem {
                 .unwrap_or((0.0, 0.0, 0.0, 1.0, 1.0));
 
             // Read AST
-            let ast = match world
+            let (ast, revision) = match world
                 .resource::<ScriptRegistry>()
                 .and_then(|s| s.get_script_by_id(script_id))
-                .map(|a| a.ast.clone())
+                .map(|a| (a.ast.clone(), a.revision))
             {
                 Some(a) => a,
                 None => continue,
             };
+            // A hot-reloaded script starts over: its top level and `on_start` run again.
+            let is_started = was_started && started_revision == revision;
 
             // ── Reset reusable buffers (preserve allocations, clear contents) ─────────────────
             // `steer_buf` is set to None each iteration by the `take()` in set_script_ctx
@@ -97,36 +100,87 @@ impl System for ScriptingSystem {
 
             let (new_tx, new_ty, new_tr, new_tsx, new_tsy) = {
                 let runner = world.get_mut::<ScriptRunner>(entity).unwrap();
+                if !is_started {
+                    // A (re)start drops the previous start's top-level bindings *before* the
+                    // transform sync below — otherwise the sync writes into an old shadowing
+                    // `let x` that the rewind then discards, leaving the real slot stale.
+                    runner.scope.rewind(super::TRANSFORM_VARS);
+                    runner.top_len = super::TRANSFORM_VARS;
+                }
                 runner.scope.set_value("x", tx);
                 runner.scope.set_value("y", ty);
                 runner.scope.set_value("rot", tr);
                 runner.scope.set_value("sx", tsx);
                 runner.scope.set_value("sy", tsy);
-                // Baseline = the 5 transform vars just set. After running the script we
-                // rewind to this length so any `let` bindings on_start/on_update introduce
-                // do NOT accumulate in the persistent scope across frames. The script scope
-                // is a transform transport (x/y/rot/sx/sy round-trip), not a store for
-                // cross-frame custom state.
-                let scope_base = runner.scope.len();
-
+                let mut ready = is_started;
                 if !is_started {
-                    call_fn_optional(&self.engine, &mut runner.scope, &ast, "on_start", ());
-                    runner.started = true;
+                    // Top-level statements run here, once — `call_fn` below is told not to
+                    // re-evaluate them (rhai's default would run them before every call).
+                    // Their bindings stay in the persistent scope (up to `top_len`) so the
+                    // callbacks keep seeing them. Only a start that succeeds counts; a failed
+                    // one is retried next frame, warned about once per revision.
+                    // Which callbacks exist is resolved once per revision (an AST scan
+                    // allocates), not on every frame.
+                    // Keyed on the revision, not on start success: a start that keeps failing
+                    // must not rescan the AST every frame.
+                    if runner.callbacks_revision != revision {
+                        runner.callbacks = Callbacks::of(&ast);
+                        runner.callbacks_revision = revision;
+                        #[cfg(test)]
+                        {
+                            runner.discoveries += 1;
+                        }
+                    }
+                    let has_on_start = runner.callbacks.on_start;
+                    let result = run_top_level(&self.engine, &mut runner.scope, &ast)
+                        .and_then(|()| reject_constant_transport(&runner.scope))
+                        .and_then(|()| {
+                            runner.top_len = runner.scope.len();
+                            if has_on_start {
+                                call_callback(&self.engine, &mut runner.scope, &ast, "on_start", ())
+                            } else {
+                                Ok(())
+                            }
+                        });
+                    ready = result.is_ok();
+                    if let Err(e) = result {
+                        runner.scope.rewind(super::TRANSFORM_VARS);
+                        runner.top_len = super::TRANSFORM_VARS;
+                        if runner.warned_revision != revision {
+                            runner.warned_revision = revision;
+                            #[cfg(test)]
+                            {
+                                runner.start_warnings += 1;
+                            }
+                            log::warn!(
+                                "Script start failed (retrying every frame, warned once): {e}"
+                            );
+                        }
+                    }
+                    runner.started = ready;
+                    runner.started_revision = revision;
                 }
-                call_fn_optional(
-                    &self.engine,
-                    &mut runner.scope,
-                    &ast,
-                    "on_update",
-                    (dt as f64,),
-                );
+                // Per-frame `let`s rewind to here, so they never accumulate; the top level's
+                // own bindings sit below it and persist.
+                let scope_base = runner.top_len;
+                if ready && runner.callbacks.on_update {
+                    if let Err(e) = call_callback(
+                        &self.engine,
+                        &mut runner.scope,
+                        &ast,
+                        "on_update",
+                        (dt as f64,),
+                    ) {
+                        log::warn!("{e}");
+                    }
+                }
 
                 let nx = runner.scope.get_value::<f64>("x").unwrap_or(tx);
                 let ny = runner.scope.get_value::<f64>("y").unwrap_or(ty);
                 let nr = runner.scope.get_value::<f64>("rot").unwrap_or(tr);
                 let nsx = runner.scope.get_value::<f64>("sx").unwrap_or(tsx);
                 let nsy = runner.scope.get_value::<f64>("sy").unwrap_or(tsy);
-                // Trim back to the transform-var baseline so per-frame `let` bindings
+                // Trim back to the top-level baseline so per-frame `let` bindings
                 // don't grow the persistent scope unboundedly (see scope_base above).
                 runner.scope.rewind(scope_base);
                 (nx, ny, nr, nsx, nsy)
@@ -165,6 +219,8 @@ impl System for ScriptingSystem {
                     for entry in &bb_buf {
                         match entry {
                             BbEntry::Bool(k, v) => bb.set_bool(k, *v),
+                            // Range-checked when the script called `bb_set_*` (api.rs), so
+                            // these narrowings cannot wrap or overflow to infinity.
                             BbEntry::Float(k, v) => bb.set_float(k, *v as f32),
                             BbEntry::Int(k, v) => bb.set_int(k, *v as i32),
                         }
@@ -294,17 +350,80 @@ impl System for ScriptingSystem {
 
 // ─── Internal helpers ────────────────────────────────────────────────────────────────
 
-fn call_fn_optional<A: rhai::FuncArgs>(
+/// Runs the script's top-level statements once, into `scope`.
+fn run_top_level(engine: &Engine, scope: &mut Scope, ast: &rhai::AST) -> Result<(), String> {
+    engine
+        .run_ast_with_scope(scope, ast)
+        .map_err(|e| format!("Script top-level error: {e}"))
+}
+
+/// Which optional callbacks a script defines (name + arity), resolved once per revision.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Callbacks {
+    pub(crate) on_start: bool,
+    pub(crate) on_update: bool,
+}
+
+impl Callbacks {
+    pub(crate) fn of(ast: &rhai::AST) -> Self {
+        let mut c = Self::default();
+        for f in ast.iter_functions() {
+            match (f.name, f.params.len()) {
+                ("on_start", 0) => c.on_start = true,
+                ("on_update", 1) => c.on_update = true,
+                _ => {}
+            }
+        }
+        c
+    }
+}
+
+/// The transform transport names the runner writes every frame with `Scope::set_value`.
+const TRANSPORT: [&str; 5] = ["x", "y", "rot", "sx", "sy"];
+
+/// A top-level `const` named like a transport variable would make the next frame's
+/// `Scope::set_value` panic (it refuses to write a constant). Reject it as a start error. A
+/// top-level `let` of the same name is fine: it shadows the slot and the sync writes into it, so
+/// it simply sets the transform's starting value.
+fn reject_constant_transport(scope: &Scope) -> Result<(), String> {
+    match TRANSPORT
+        .iter()
+        .find(|n| scope.is_constant(n) == Some(true))
+    {
+        Some(n) => Err(format!(
+            "Script top-level error: `const {n}` shadows the transform variable `{n}`, which \
+             the engine writes every frame — use `let {n} = …;` to set a starting value"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Calls callback `fn_name` *without* re-running the top level. The caller checks it exists
+/// (see [`Callbacks`]); every error here is a real script error. Arguments are a tuple, which
+/// rhai parses into an inline small-vector — no heap allocation per call.
+pub(super) fn call_callback<A: rhai::FuncArgs>(
     engine: &Engine,
     scope: &mut Scope,
     ast: &rhai::AST,
     fn_name: &str,
     args: A,
-) {
-    if let Err(e) = engine.call_fn::<()>(scope, ast, fn_name, args) {
-        match *e {
-            EvalAltResult::ErrorFunctionNotFound(_, _) => {}
-            ref other => log::warn!("Script '{fn_name}' error: {other}"),
-        }
-    }
+) -> Result<(), String> {
+    let options = CallFnOptions::new().eval_ast(false);
+    engine
+        .call_fn_with_options::<rhai::Dynamic>(options, scope, ast, fn_name, args)
+        .map(|_| ())
+        .map_err(|e| {
+            let hint = match *e {
+                EvalAltResult::ErrorModuleNotFound(..) => {
+                    " — a top-level `import` is not visible inside callbacks; move the `import` \
+                     into the function that uses it"
+                }
+                EvalAltResult::ErrorVariableNotFound(ref v, _) if v.starts_with("global::") => {
+                    " — `global::` constants from the top level are not visible inside \
+                     callbacks; refer to the constant by its plain name"
+                }
+                _ => "",
+            };
+            format!("Script '{fn_name}' error: {e}{hint}")
+        })
 }

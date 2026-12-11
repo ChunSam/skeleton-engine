@@ -297,7 +297,12 @@ impl Inverter {
 
 impl BehaviorNode for Inverter {
     fn tick(&mut self, world: &mut World, entity: Entity, dt: f32) -> BehaviorStatus {
-        match self.child.tick(world, entity, dt) {
+        let status = self.child.tick(world, entity, dt);
+        if status != BehaviorStatus::Running {
+            // A finished child starts over next time, like `Sequence`/`Selector` children.
+            self.child.reset();
+        }
+        match status {
             BehaviorStatus::Success => BehaviorStatus::Failure,
             BehaviorStatus::Failure => BehaviorStatus::Success,
             BehaviorStatus::Running => BehaviorStatus::Running,
@@ -328,7 +333,11 @@ impl BehaviorNode for AlwaysSucceed {
     fn tick(&mut self, world: &mut World, entity: Entity, dt: f32) -> BehaviorStatus {
         match self.child.tick(world, entity, dt) {
             BehaviorStatus::Running => BehaviorStatus::Running,
-            _ => BehaviorStatus::Success,
+            _ => {
+                // A finished child starts over next time.
+                self.child.reset();
+                BehaviorStatus::Success
+            }
         }
     }
 
@@ -352,8 +361,14 @@ impl BehaviorTree {
         Self { root }
     }
 
+    /// Ticks the root. When the root finishes (`Success` or `Failure`) it is reset, so the
+    /// next tick starts the tree over instead of resuming a finished node's stale state.
     pub fn tick(&mut self, world: &mut World, entity: Entity, dt: f32) -> BehaviorStatus {
-        self.root.tick(world, entity, dt)
+        let status = self.root.tick(world, entity, dt);
+        if status != BehaviorStatus::Running {
+            self.root.reset();
+        }
+        status
     }
 
     /// Resets the entire tree state starting from the root.
@@ -805,6 +820,97 @@ mod tests {
             sel.tick(&mut w, e, 0.016),
             BehaviorStatus::Running,
             "child state was not reset after Selector failed"
+        );
+    }
+
+    /// Runs for `n` ticks, then succeeds; `reset` starts it over. Stateful, like a real action.
+    struct RunFor {
+        n: u32,
+        ticks: u32,
+    }
+    impl RunFor {
+        fn boxed(n: u32) -> Box<Self> {
+            Box::new(Self { n, ticks: 0 })
+        }
+    }
+    impl BehaviorNode for RunFor {
+        fn tick(&mut self, _: &mut World, _: Entity, _: f32) -> BehaviorStatus {
+            self.ticks += 1;
+            if self.ticks > self.n {
+                BehaviorStatus::Success
+            } else {
+                BehaviorStatus::Running
+            }
+        }
+        fn reset(&mut self) {
+            self.ticks = 0;
+        }
+    }
+
+    #[test]
+    fn inverter_resets_finished_child() {
+        let (mut w, e) = dummy();
+        let mut n = Inverter::new(RunFor::boxed(1));
+        assert_eq!(n.tick(&mut w, e, 0.0), BehaviorStatus::Running);
+        assert_eq!(n.tick(&mut w, e, 0.0), BehaviorStatus::Failure);
+        assert_eq!(
+            n.tick(&mut w, e, 0.0),
+            BehaviorStatus::Running,
+            "Inverter resumed a finished child instead of restarting it"
+        );
+    }
+
+    #[test]
+    fn always_succeed_resets_finished_child() {
+        let (mut w, e) = dummy();
+        let mut n = AlwaysSucceed::new(RunFor::boxed(1));
+        assert_eq!(n.tick(&mut w, e, 0.0), BehaviorStatus::Running);
+        assert_eq!(n.tick(&mut w, e, 0.0), BehaviorStatus::Success);
+        assert_eq!(
+            n.tick(&mut w, e, 0.0),
+            BehaviorStatus::Running,
+            "AlwaysSucceed resumed a finished child instead of restarting it"
+        );
+    }
+
+    #[test]
+    fn tree_resets_finished_root() {
+        let (mut w, e) = dummy();
+        let mut t = BehaviorTree::new(RunFor::boxed(1));
+        assert_eq!(t.tick(&mut w, e, 0.0), BehaviorStatus::Running);
+        assert_eq!(t.tick(&mut w, e, 0.0), BehaviorStatus::Success);
+        assert_eq!(
+            t.tick(&mut w, e, 0.0),
+            BehaviorStatus::Running,
+            "BehaviorTree resumed a finished root instead of restarting it"
+        );
+    }
+
+    /// Investigation only (group 7, row "Sequence is memoised"): documents current behaviour.
+    /// While a later child is `Running`, an earlier condition is *not* re-checked — the guard
+    /// flips to false and the sequence keeps running its action.
+    #[test]
+    fn sequence_does_not_recheck_earlier_condition_while_later_child_runs() {
+        struct Flag;
+        impl BehaviorNode for Flag {
+            fn tick(&mut self, w: &mut World, e: Entity, _: f32) -> BehaviorStatus {
+                match w.get::<Blackboard>(e).and_then(|b| b.get_bool("see")) {
+                    Some(true) => BehaviorStatus::Success,
+                    _ => BehaviorStatus::Failure,
+                }
+            }
+        }
+        let (mut w, e) = dummy();
+        let mut bb = Blackboard::new();
+        bb.set_bool("see", true);
+        w.add_component(e, bb);
+        let mut seq = Sequence::new(vec![Box::new(Flag), Box::new(AlwaysRun)]);
+        assert_eq!(seq.tick(&mut w, e, 0.0), BehaviorStatus::Running);
+        w.get_mut::<Blackboard>(e).unwrap().set_bool("see", false);
+        assert_eq!(
+            seq.tick(&mut w, e, 0.0),
+            BehaviorStatus::Running,
+            "behaviour changed: Sequence now re-checks earlier children"
         );
     }
 }

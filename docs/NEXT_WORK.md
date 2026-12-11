@@ -238,7 +238,8 @@ which also closes group 2's `hierarchy::attach` cycle row (the two overlapped). 
 **Group 3's 6 fix-now rows and 4 of its 6 backlog rows closed in v0.161.0; group 4's other 4
 fix-now rows and 6 of its 10 backlog rows in v0.161.1; group 5's 3 fix-now rows and 4 of
 its 10 backlog rows in v0.162.0 (a fifth did not reproduce); group 6's 2 fix-now rows and 8 of
-its 12 backlog rows in v0.163.0 (two more pinned as-is).**
+its 12 backlog rows in v0.163.0 (two more pinned as-is); group 7's 3 fix-now rows and 9 of
+its 12 backlog rows in v0.164.0 (one more pinned as-is).**
 
 **The 2026-09-11 audio review closed in v0.159.5, all 9 rows**, including the measured crossfade
 fix; the later channel-transition analysis finding is fixed too. The editor continuation
@@ -584,7 +585,7 @@ pathfinding from a wall/off-map start is `None`; Seek/Arrive stop on the target.
 | ~~**Removing a behaviour leaves `SteeringVelocity` applied** — the entity slides on forever. Undocumented whether intended.~~ **INTENDED v0.163.0** — `stop_steering()` zeroes it explicitly; documented on `SteeringVelocity`, pinned by `removing_a_behaviour_keeps_the_last_velocity` | `src/steering.rs:327-341` | Unit test |
 | **(UNMEASURED)** Tile animation builds a new `Vec` every frame. | `src/tilemap/animation.rs:273` | `tests/per_frame_alloc.rs` |
 
-### Open — the 2026-12-08 game-logic review (group 7)
+### Fix-now closed in v0.164.0 — the 2026-12-08 game-logic review (group 7)
 
 Group 7 of the same plan: **18 files / 5,606 lines** (`src/dialogue/*`, `src/scripting/*`,
 `scripting.rs`, `behavior.rs`, `coroutine.rs`, `timer.rs`, `history.rs`), read in full with inline
@@ -600,29 +601,39 @@ trimming incl. 0, swap-based undo/redo), `Coroutine` carry-over and zero/negativ
 ids, UTF-8-safe typewriter, `Sequence`/`Selector` child reset, script op/size/depth limits,
 generation-checked despawn, `DialogueVars` persistence in `rpg_quest_game` (`:1285`).
 
-**Fix now — wrong behaviour (3)**
+**Fix now — wrong behaviour (3) — all closed in v0.164.0**, plus nine of the twelve backlog rows;
+one more (`Sequence` memoisation) was confirmed and pinned without a change. Each fix has a unit
+test seen to fail with the fix reverted, bar two that could not be made to fail first (the
+per-frame callback lookup, and an import-test file race). Four Codex passes (5, 5, 1, then the
+last change only) reshaped the script fix: running the top level once must keep its bindings, so
+they live in a preserved scope; a top-level `const` of a transform name panicked the host; a hot
+reload restored stale transforms; integer `Eq` lost precision through `f64`. ⚠️ **Accepted
+limit:** a top-level `import` and `global::NAME` do not reach callbacks — rhai 1.25 gives each
+`call_fn` fresh global state, and the only fix is rhai's `internals` feature (a dependency change,
+not taken). No `.rhai` file exists in the repo. Not measured: that a script callback allocates
+nothing per frame (read-derived from rhai's tuple `FuncArgs`).
 
 | Item | Where | What settles it |
 |---|---|---|
-| *(re-read)* **`Timer::once(0.0)` (or negative) never reports `just_finished`.** It is `finished()` at construction, so the first `tick` returns early. "Fire once next frame" never fires. | `src/timer.rs:44-47, 69-71` | Unit test: `once(0.0)`, one `tick`, `just_finished()` |
-| *(re-read)* **A repeating timer fires once per frame however many periods passed** — the rest are discarded by `%`, and there is no count API. The test `repeating_catches_up_…` only bounds `elapsed`. A 2 s hitch in `survivor_game` fires one shot where several were due; spawns the same. | `src/timer.rs:49-57` | Unit test: `repeating(1.0)`, `tick(3.5)` → 3 fires |
-| *(re-read)* **Script top-level statements run on every call.** rhai 1.25's `call_fn` defaults to `eval_ast: true`, so top-level code runs before `on_start` and before every `on_update` — a top-level `spawn_entity();` spawns every frame, `bb_set_int("hp", 100);` resets hp every frame. | `src/scripting/execution.rs:113, 116-122, 304` | Unit test: top-level `spawn_entity();`, 3 frames, count spawns |
+| ~~*(re-read)* **`Timer::once(0.0)` (or negative) never reports `just_finished`.** It is `finished()` at construction, so the first `tick` returns early. "Fire once next frame" never fires.~~ **DONE v0.164.0** — fires on the first tick. Test `once_zero_or_negative_fires_on_first_tick` | `src/timer.rs:44-47, 69-71` | Unit test: `once(0.0)`, one `tick`, `just_finished()` |
+| ~~*(re-read)* **A repeating timer fires once per frame however many periods passed** — the rest are discarded by `%`, and there is no count API. The test `repeating_catches_up_…` only bounds `elapsed`. A 2 s hitch in `survivor_game` fires one shot where several were due; spawns the same.~~ **DONE v0.164.0** — new `times_finished()` (saturating); `survivor_game` shooting uses it. Tests `repeating_counts_every_period_in_a_long_tick`, `tiny_duration_count_saturates_instead_of_falling_back_to_one` | `src/timer.rs:49-57` | Unit test: `repeating(1.0)`, `tick(3.5)` → 3 fires |
+| ~~*(re-read)* **Script top-level statements run on every call.** rhai 1.25's `call_fn` defaults to `eval_ast: true`, so top-level code runs before `on_start` and before every `on_update` — a top-level `spawn_entity();` spawns every frame, `bb_set_int("hp", 100);` resets hp every frame.~~ **DONE v0.164.0** — top level once, bindings preserved; import/`global::` limit above. Tests `top_level_statements_run_once_not_every_frame`, `top_level_variable_persists_into_callbacks_across_frames`, `top_level_const_is_visible_in_callbacks_across_frames`, `top_level_const_of_a_transport_name_does_not_panic_the_host`, `hot_reload_drops_old_startup_bindings_before_syncing_transforms` | `src/scripting/execution.rs:113, 116-122, 304` | Unit test: top-level `spawn_entity();`, 3 frames, count spawns |
 
-**Backlog (12)**
+**Backlog (12) — nine closed in v0.164.0, one pinned as-is; open: the two unmeasured per-frame costs**
 
 | Item | Where | What settles it |
 |---|---|---|
-| Compilation uses a default `Engine::new()`, so `ScriptingLimits::max_expr_depth` never reaches the parser; deep expressions fail to compile and silently become an empty script. | `src/scripting/loading.rs:25` | Unit test |
-| `bb_set_int` truncates i64→i32 and `bb_set_float` f64→f32 silently (3,000,000,000 stores negative). | `src/scripting/execution.rs:168-169` | Unit test |
-| A failed `on_start` still sets `started`, so it is never retried; hot reload does not reset it either. | `src/scripting/execution.rs:112-115` | Unit test |
-| `Sequence` is memoised: while a later child is `Running`, earlier conditions are not re-checked — a guard keeps chasing a player it no longer sees (`rpg_quest_game` guards use `Sequence`). | `src/behavior.rs:221-234` | Unit test, or eyes |
-| `Inverter`, `AlwaysSucceed` and `BehaviorTree::tick` never reset a finished child; a stateful root restarts from stale state. | `src/behavior.rs:299-337, 355-357` | Unit test |
+| ~~Compilation uses a default `Engine::new()`, so `ScriptingLimits::max_expr_depth` never reaches the parser; deep expressions fail to compile and silently become an empty script.~~ **DONE v0.164.0** — compiles with `ScriptRegistry` limits (`set_limits`). Test `compile_honours_scripting_limits_expr_depth` | `src/scripting/loading.rs:25` | Unit test |
+| ~~`bb_set_int` truncates i64→i32 and `bb_set_float` f64→f32 silently (3,000,000,000 stores negative).~~ **DONE v0.164.0** — out of range is a script error. Tests `bb_set_int_out_of_range_is_an_error_not_a_wrap`, `bb_set_float_out_of_range_is_an_error_not_infinity` | `src/scripting/execution.rs:168-169` | Unit test |
+| ~~A failed `on_start` still sets `started`, so it is never retried; hot reload does not reset it either.~~ **DONE v0.164.0** — retried, warned once per revision; reload restarts; callbacks found by name+arity. Tests `failed_on_start_is_retried_and_blocks_update`, `hot_reload_restarts_the_runner`, `error_inside_on_start_is_not_mistaken_for_a_missing_on_start`, `failing_start_warns_once_per_revision` | `src/scripting/execution.rs:112-115` | Unit test |
+| ~~`Sequence` is memoised: while a later child is `Running`, earlier conditions are not re-checked — a guard keeps chasing a player it no longer sees (`rpg_quest_game` guards use `Sequence`).~~ **CONFIRMED, NOT CHANGED v0.164.0** — `rpg_quest_game` guards are patrol-only (no sight check), so the visible effect is only a path not re-planned mid-segment on a grid that never changes. Smallest fix if needed: a separate `ReactiveSequence`. Pinned by `sequence_does_not_recheck_earlier_condition_while_later_child_runs` | `src/behavior.rs:221-234` | Unit test, or eyes |
+| ~~`Inverter`, `AlwaysSucceed` and `BehaviorTree::tick` never reset a finished child; a stateful root restarts from stale state.~~ **DONE v0.164.0** — finished child reset. Tests `inverter_resets_finished_child`, `always_succeed_resets_finished_child`, `tree_resets_finished_root` | `src/behavior.rs:299-337, 355-357` | Unit test |
 | **(UNMEASURED)** `BehaviorSystem` allocates a `Vec` and takes/re-adds the component per entity per frame. | `src/behavior.rs:386` | `tests/per_frame_alloc.rs` |
-| `CoroutineRunner` is not registered persistent, so after a scene reset the system silently stops and the documented `resource_mut::<CoroutineRunner>().unwrap()` panics. | `src/coroutine.rs:249-251` | Unit test |
-| `DialogueBox::localized` starts with empty `lines`, so `is_finished()` is true before the first localisation pass — and forever without a `LocaleResource`. | `src/dialogue/model.rs:221-237, 471-473` | Unit test |
-| On-screen choice numbers count only visible (condition-passing) choices; the simple `choose(i)` indexes all of them, so "choice 2" picks a different line. | `src/dialogue/model.rs:389-414` vs `system.rs:86-90` | Unit test |
-| `Eq` requires the same variant (`Int(10) != Float(10.0)`), but ordering compares as f64 — so `Ge` and `Le` are both true while `Eq` is false. | `src/dialogue/vars.rs:140-152` | Unit test |
-| A branch node with no choice falls through to the next node; accidental fall-through into a sibling branch and unreachable nodes are not reported. | `src/dialogue/tree.rs:168-200` | Unit test |
+| ~~`CoroutineRunner` is not registered persistent, so after a scene reset the system silently stops and the documented `resource_mut::<CoroutineRunner>().unwrap()` panics.~~ **DONE v0.164.0** — scene state: a default resource re-inserted empty on reset, not persisted. Test `coroutine_runner_is_fresh_after_a_scene_reset` | `src/coroutine.rs:249-251` | Unit test |
+| ~~`DialogueBox::localized` starts with empty `lines`, so `is_finished()` is true before the first localisation pass — and forever without a `LocaleResource`.~~ **DONE v0.164.0** — keys shown until localised. Test `localized_box_is_not_finished_before_its_first_resolve` | `src/dialogue/model.rs:221-237, 471-473` | Unit test |
+| ~~On-screen choice numbers count only visible (condition-passing) choices; the simple `choose(i)` indexes all of them, so "choice 2" picks a different line.~~ **DIAGNOSIS WRONG v0.164.0** — `choose(i)` indexes *unconditioned* choices (pinned by existing tests), so they differ only on a line with conditioned choices; now warns there + docs. Test `plain_choose_index_differs_from_screen_number_on_mixed_line` | `src/dialogue/model.rs:389-414` vs `system.rs:86-90` | Unit test |
+| ~~`Eq` requires the same variant (`Int(10) != Float(10.0)`), but ordering compares as f64 — so `Ge` and `Le` are both true while `Eq` is false.~~ **DONE v0.164.0** — numeric across Int/Float, exact for Int/Int. Tests `numeric_eq_agrees_with_ordering_across_int_and_float`, `mixed_int_float_eq_is_exact` | `src/dialogue/vars.rs:140-152` | Unit test |
+| ~~A branch node with no choice falls through to the next node; accidental fall-through into a sibling branch and unreachable nodes are not reported.~~ **DONE v0.164.0** — `DialogueTree::warnings()`, load not blocked. Tests `branch_falling_into_sibling_branch_is_reported`, `unreachable_node_is_reported`, `well_formed_trees_have_no_flow_warnings` | `src/dialogue/tree.rs:168-200` | Unit test |
 | **(UNMEASURED)** `DialogueSystem` clones `DialogueStyle` and all of `DialogueVars` every frame, even with no dialogue box. | `src/dialogue/system.rs:64-77` | `tests/per_frame_alloc.rs` |
 
 ### Open — the 2026-12-08 animation review (group 8)

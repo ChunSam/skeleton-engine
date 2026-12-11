@@ -4,6 +4,36 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.164.0
+
+### Game logic: timers that catch up, scripts that start once, dialogue and behaviour fixes
+
+Fixes the three fix-now rows and nine backlog rows of the 2026-12-08 game-logic review (group 7
+in `docs/NEXT_WORK.md`); one more row was investigated and pinned, not changed.
+
+- **Timers.** `Timer::once(0.0)` (or negative) now fires on the first tick. New
+  `Timer::times_finished()` reports how many periods a tick completed (saturating at `u32::MAX`);
+  `survivor_game` fires that many shots after a hitch.
+- **Scripts run their top level once.** rhai's `call_fn` re-ran top-level statements before
+  every `on_start`/`on_update`, so a top-level `spawn_entity();` spawned every frame. The top
+  level now runs at start and on hot reload; its `let`/`const` bindings stay visible to callbacks.
+  ⚠️ A top-level `import`, and `global::NAME`, do not reach callbacks (rhai 1.25 gives each call a
+  fresh global state) — put the `import` inside the callback; the error says so. A top-level
+  `const` named `x`/`y`/`rot`/`sx`/`sy` is a start error.
+- **Script start and limits.** A failed `on_start` is retried each frame with `on_update`
+  skipped (one warning per revision); hot reload restarts the runner. Compilation honours
+  `ScriptingLimits` (new `ScriptRegistry::set_limits`/`limits`). `bb_set_int`/`bb_set_float`
+  with an out-of-range value is a script error instead of a silently truncated store.
+- **Behaviour trees.** `Inverter`, `AlwaysSucceed` and `BehaviorTree::tick` reset a finished
+  child. `Sequence` memoisation is unchanged and pinned by a test.
+- **Coroutines.** `CoroutineRunner` is a default resource re-inserted empty on every scene reset,
+  so `CoroutineSystem` keeps running and `resource_mut::<CoroutineRunner>()` no longer panics.
+- **Dialogue.** `DialogueBox::localized` shows its keys until localised instead of reporting
+  finished. `Eq`/`Ne` conditions compare `Int` and `Float` numerically without losing integer
+  precision. New `DialogueTree::warnings()` reports fall-through into a sibling branch and
+  unreachable nodes (the load still succeeds). Plain `choose(i)` warns when used on a line with
+  conditioned choices, whose screen numbering differs.
+
 ## 0.163.0
 
 ### Map and pathing: tilemap rebuilds, bounded FOV, safe steering
