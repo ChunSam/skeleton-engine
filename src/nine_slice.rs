@@ -89,22 +89,37 @@ pub(crate) struct SubQuad {
     pub uv: UvRect,
 }
 
+/// Clamps a border pair `(a, b)` to `>= 0` and, when together they exceed `total`, scales both
+/// down proportionally so they exactly fill it. Used for the positional borders (`total` = panel
+/// width/height) and the UV borders (`total` = 1), so the two partitions stay consistent: no
+/// border overflows the panel, and no centre goes negative (a flipped UV sample).
+fn fit_borders(a: f32, b: f32, total: f32) -> (f32, f32) {
+    let (a, b, total) = (a.max(0.0), b.max(0.0), total.max(0.0));
+    let sum = a + b;
+    if sum > total {
+        let k = total / sum;
+        (a * k, b * k)
+    } else {
+        (a, b)
+    }
+}
+
 /// Computes the nine sub-quads for a panel of `size` (world pixels) sampling base
 /// region `uv`, given the border parameters `ns`.
 ///
 /// Centers are in the panel's local frame (origin = center, `+y` up). The sub-quads
 /// tile to cover exactly `[-size/2, size/2]` in position and exactly `uv` in texture
-/// space. Sub-quads whose width or height collapses to zero (a zero border, or a
-/// center squeezed out by oversized borders) are omitted, so the result holds
+/// space. Borders that together exceed the panel (or UV borders summing past 1) shrink
+/// proportionally to fit. Sub-quads whose width or height collapses to zero (a zero border,
+/// or a center squeezed out by oversized borders) are omitted, so the result holds
 /// between 0 and 9 quads.
 pub(crate) fn nine_slice_subquads(size: Vec2, uv: UvRect, ns: &NineSlice) -> Vec<SubQuad> {
     let (w, h) = (size.x, size.y);
 
     // ── Position partition ────────────────────────────────────────────────────
-    // Columns (x): left, center, right. Borders clamped to >= 0; the center
-    // absorbs whatever is left (clamped to >= 0 so oversized borders just collapse it).
-    let bl = ns.border[LEFT].max(0.0);
-    let br = ns.border[RIGHT].max(0.0);
+    // Columns (x): left, center, right. Borders clamped to >= 0 and shrunk proportionally
+    // when they exceed the panel; the center absorbs whatever is left.
+    let (bl, br) = fit_borders(ns.border[LEFT], ns.border[RIGHT], w);
     let col_w = [bl, (w - bl - br).max(0.0), br];
     let mut x = -w * 0.5;
     let mut col_cx = [0.0f32; 3];
@@ -115,8 +130,7 @@ pub(crate) fn nine_slice_subquads(size: Vec2, uv: UvRect, ns: &NineSlice) -> Vec
     // Rows (y): top, middle, bottom. Index 0 is the lowest local y, which — because
     // world `+y` is screen-down and the unit quad puts `v = 0` at its lowest y — is the
     // panel's visual TOP. So row 0 uses the TOP border and samples the lowest `v`.
-    let bt = ns.border[TOP].max(0.0);
-    let bb = ns.border[BOTTOM].max(0.0);
+    let (bt, bb) = fit_borders(ns.border[TOP], ns.border[BOTTOM], h);
     let row_h = [bt, (h - bt - bb).max(0.0), bb];
     let mut y = -h * 0.5;
     let mut row_cy = [0.0f32; 3];
@@ -126,8 +140,7 @@ pub(crate) fn nine_slice_subquads(size: Vec2, uv: UvRect, ns: &NineSlice) -> Vec
     }
 
     // ── UV partition (matched to the position partition, so it tiles `uv`) ──────
-    let uvl = ns.uv_border[LEFT];
-    let uvr = ns.uv_border[RIGHT];
+    let (uvl, uvr) = fit_borders(ns.uv_border[LEFT], ns.uv_border[RIGHT], 1.0);
     let u_w = [
         uvl * uv.u_size,
         (1.0 - uvl - uvr) * uv.u_size,
@@ -141,8 +154,7 @@ pub(crate) fn nine_slice_subquads(size: Vec2, uv: UvRect, ns: &NineSlice) -> Vec
     }
     // Row 0 (the panel's visual top) samples the lowest v, matching the row-height order
     // above and how the unit quad samples (uv `v_offset` sits at the sprite's top edge).
-    let uvt = ns.uv_border[TOP];
-    let uvb = ns.uv_border[BOTTOM];
+    let (uvt, uvb) = fit_borders(ns.uv_border[TOP], ns.uv_border[BOTTOM], 1.0);
     let v_h = [
         uvt * uv.v_size,
         (1.0 - uvt - uvb) * uv.v_size,
@@ -179,6 +191,42 @@ mod tests {
 
     fn approx(a: f32, b: f32) -> bool {
         (a - b).abs() < EPS
+    }
+
+    /// Borders larger than the panel shrink proportionally: every sub-quad stays inside
+    /// `[-w/2, w/2] x [-h/2, h/2]` (a 100-wide panel with 80 borders drew from -50 to 110).
+    #[test]
+    fn oversized_borders_stay_inside_the_panel() {
+        let ns = NineSlice::new([80.0, 20.0, 60.0, 60.0], [0.2; 4]);
+        let (w, h) = (100.0, 40.0);
+        let q = nine_slice_subquads(Vec2::new(w, h), UvRect::FULL, &ns);
+        assert!(!q.is_empty());
+        for s in &q {
+            let (lo, hi) = (s.local_center - s.size * 0.5, s.local_center + s.size * 0.5);
+            assert!(lo.x >= -w / 2.0 - EPS && hi.x <= w / 2.0 + EPS, "{s:?}");
+            assert!(lo.y >= -h / 2.0 - EPS && hi.y <= h / 2.0 + EPS, "{s:?}");
+        }
+        // Proportional: left:right stays 80:20 → 80 and 20 of 100 exactly fit; top/bottom halve.
+        let left = q
+            .iter()
+            .find(|s| approx(s.local_center.x, -50.0 + 40.0))
+            .unwrap();
+        assert!(approx(left.size.x, 80.0));
+        assert!(q.iter().all(|s| approx(s.size.y, 20.0)));
+    }
+
+    /// UV borders summing past 1 must not give the centre a negative UV width (a flipped
+    /// sample); they shrink proportionally, so the UV partition still tiles the region.
+    #[test]
+    fn oversized_uv_borders_never_go_negative() {
+        let ns = NineSlice::new([10.0; 4], [0.75, 0.75, 0.6, 0.6]);
+        let q = nine_slice_subquads(Vec2::new(100.0, 100.0), UvRect::FULL, &ns);
+        assert_eq!(q.len(), 9);
+        for s in &q {
+            assert!(s.uv.u_size >= 0.0 && s.uv.v_size >= 0.0, "{s:?}");
+            assert!(s.uv.u_offset + s.uv.u_size <= 1.0 + EPS, "{s:?}");
+            assert!(s.uv.v_offset + s.uv.v_size <= 1.0 + EPS, "{s:?}");
+        }
     }
 
     #[test]
@@ -256,7 +304,7 @@ mod tests {
 
     #[test]
     fn oversized_borders_collapse_center_only() {
-        // Borders wider than the panel: center collapses, corners/edges remain.
+        // Borders wider than the panel: center collapses, corners/edges remain (shrunk to fit).
         let ns = NineSlice::uniform(80.0, 0.25);
         let q = nine_slice_subquads(Vec2::new(100.0, 100.0), UvRect::FULL, &ns);
         // No sub-quad may have a negative size.

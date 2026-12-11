@@ -226,6 +226,62 @@ pub struct ParticleBurst {
     pub remaining: u32,
 }
 
+// ─── Emission policy (shared with the GPU path) ───────────────────────────────
+
+/// How many particles a continuous emitter spawns this frame. Advances `timer` by `dt`.
+///
+/// Shared by the CPU [`ParticleSystem`] and `gpu_particle::collect_new_particles` so the two
+/// cannot drift. On a slow frame where the timer covers several intervals, spawns that many
+/// (density stays frame-rate independent), capped at `max_per_frame` — the surplus is dropped.
+///
+/// Closed form, NOT a drain loop. `spawn_rate: f32::INFINITY` makes the interval exactly 0.0,
+/// and `timer -= 0.0` never terminates — a `while timer >= interval` loop hung the frame
+/// forever, and a cap applied after the loop could not save it. A degenerate interval emits the
+/// cap and clears the timer instead.
+pub(crate) fn continuous_spawn_count(
+    timer: &mut f32,
+    dt: f32,
+    spawn_rate: f32,
+    max_per_frame: u32,
+) -> u32 {
+    *timer += dt;
+    let interval = 1.0 / spawn_rate;
+    let count = if interval > 0.0 && interval.is_finite() {
+        let n = (*timer / interval).floor();
+        if n >= max_per_frame as f32 {
+            // Capped: drop the backlog with `rem_euclid`, which stays in `[0, interval)`. The
+            // subtraction below overflows when `timer / interval` is inf (e.g. `spawn_rate: 1e38`
+            // with a 4 s frame): `inf * interval` made the timer -inf, then NaN, and emission
+            // stopped for good.
+            *timer = timer.rem_euclid(interval);
+            return max_per_frame;
+        }
+        *timer -= n * interval;
+        if n > 0.0 {
+            n as u32
+        } else {
+            0
+        }
+    } else {
+        *timer = 0.0;
+        max_per_frame
+    };
+    count.min(max_per_frame)
+}
+
+/// `velocity` plus a uniform ±`spread` per axis. Shared by the CPU and GPU emitters.
+///
+/// `.abs()`: a negative spread makes `-x..=x` an EMPTY range and `gen_range` panics on it. A
+/// spread is a +/- magnitude, so the sign carries no meaning and mirroring it is the
+/// intent-preserving read. (A NaN spread still panics — as before, on both paths.)
+pub(crate) fn spread_velocity(rng: &mut impl Rng, velocity: Vec2, spread: Vec2) -> Vec2 {
+    let (sx, sy) = (spread.x.abs(), spread.y.abs());
+    Vec2::new(
+        velocity.x + rng.gen_range(-sx..=sx),
+        velocity.y + rng.gen_range(-sy..=sy),
+    )
+}
+
 // ─── System ───────────────────────────────────────────────────────────────────
 
 pub struct ParticleSystem;
@@ -256,7 +312,9 @@ impl System for ParticleSystem {
         let mut to_despawn = Vec::new();
         for (entity, age, lifetime, velocity, gravity, color_start, color_end) in updates {
             let new_age = age + dt;
-            if new_age >= lifetime {
+            // A NaN lifetime expires at once instead of living forever (with a NaN colour
+            // lerp): `age >= NaN` is always false.
+            if new_age >= lifetime || lifetime.is_nan() {
                 to_despawn.push(entity);
                 continue;
             }
@@ -338,33 +396,7 @@ impl System for ParticleSystem {
             if emit && spawn_rate > 0.0 {
                 let spawn_count = {
                     let em = world.get_mut::<ParticleEmitter>(emitter_entity).unwrap();
-                    em.timer += dt;
-                    let interval = 1.0 / spawn_rate;
-                    // On a slow frame where timer exceeds interval multiple times, spawn
-                    // that many. (Previously only one was spawned per frame, making density
-                    // framerate-dependent.)
-                    // Closed form, NOT a drain loop. `spawn_rate: f32::INFINITY` makes
-                    // `interval` exactly 0.0, and `timer -= 0.0` never terminates — the old
-                    // `while em.timer >= interval` loop hung the frame forever. The
-                    // `max_per_frame` cap could not save it because it was applied to the
-                    // count AFTER the loop had already spun.
-                    let count = if interval > 0.0 && interval.is_finite() {
-                        let n = (em.timer / interval).floor();
-                        em.timer -= n * interval;
-                        if n > 0.0 {
-                            n.min(u32::MAX as f32) as u32
-                        } else {
-                            0
-                        }
-                    } else {
-                        // Degenerate interval (infinite spawn_rate): emit the per-frame cap and
-                        // clear the timer rather than spinning.
-                        em.timer = 0.0;
-                        em.max_per_frame
-                    };
-                    // Runaway guard: cap at the emitter's `max_per_frame` (default 64) — handles a
-                    // very large spawn_rate + long dt; raised for dense rain/snow.
-                    count.min(em.max_per_frame)
+                    continuous_spawn_count(&mut em.timer, dt, spawn_rate, em.max_per_frame)
                 };
 
                 if spawn_count > 0 {
@@ -373,14 +405,7 @@ impl System for ParticleSystem {
                         .get::<ParticleEmitter>(emitter_entity)
                         .and_then(|em| em.texture.clone());
                     for _ in 0..spawn_count {
-                        // `.abs()`: a negative spread makes `-x..=x` an EMPTY range and
-                        // `gen_range` panics on it. A spread is a +/- magnitude, so the sign
-                        // carries no meaning and mirroring it is the intent-preserving read.
-                        let (sx, sy) = (spread.x.abs(), spread.y.abs());
-                        let actual_velocity = Vec2::new(
-                            velocity.x + rng.gen_range(-sx..=sx),
-                            velocity.y + rng.gen_range(-sy..=sy),
-                        );
+                        let actual_velocity = spread_velocity(&mut rng, velocity, spread);
                         let spawn_pos = pos + emit_shape.sample_offset(&mut rng);
 
                         spawn_particle(
@@ -486,6 +511,46 @@ fn spawn_particle(
 mod tests {
     use super::*;
     use crate::ecs::World;
+
+    /// A huge finite rate with a long frame overflows `timer / interval` to inf; the timer must
+    /// stay finite so emission continues on later frames (it went -inf, then NaN, and stopped).
+    #[test]
+    fn huge_rate_keeps_emitting_every_frame() {
+        let mut timer = 0.0;
+        for frame in 0..5 {
+            let n = continuous_spawn_count(&mut timer, 4.0, 1e38, 64);
+            assert_eq!(n, 64, "frame {frame}");
+            assert!(
+                timer.is_finite() && timer >= 0.0,
+                "frame {frame}: timer {timer}"
+            );
+        }
+    }
+
+    /// A NaN lifetime must still expire (`age >= NaN` is false) instead of living forever
+    /// with a NaN colour.
+    #[test]
+    fn nan_lifetime_particle_expires() {
+        let mut world = World::new();
+        let p = world.spawn();
+        world.add_component(p, Transform::default());
+        world.add_component(
+            p,
+            Particle {
+                lifetime: f32::NAN,
+                age: 0.0,
+                velocity: Vec2::ZERO,
+                gravity: Vec2::ZERO,
+                color_start: Color::WHITE,
+                color_end: Color::WHITE,
+            },
+        );
+        ParticleSystem.run(&mut world, 0.016);
+        assert!(
+            !world.is_alive(p),
+            "NaN-lifetime particle must be despawned"
+        );
+    }
 
     #[test]
     fn burst_emits_count_then_retires_emitter() {

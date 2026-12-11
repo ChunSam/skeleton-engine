@@ -1,5 +1,4 @@
 use glam::Vec2;
-use rand::Rng;
 
 use crate::color::Color;
 use crate::components::Transform;
@@ -23,6 +22,10 @@ impl Default for GpuParticleConfig {
         Self { capacity: 4096 }
     }
 }
+
+/// Default [`GpuParticleEmitter::max_per_frame`]. Higher than the CPU emitter's 64 because GPU
+/// particles are meant for volume (1024/frame = 61k/s at 60 fps).
+pub const DEFAULT_GPU_MAX_PER_FRAME: u32 = 1024;
 
 /// Particle emitter component updated via a GPU compute shader.
 ///
@@ -70,6 +73,11 @@ pub struct GpuParticleEmitter {
     pub emit_shape: EmitShape,
     /// When false, emission is paused.
     pub emit: bool,
+    /// Most particles this emitter spawns in one frame (default
+    /// [`DEFAULT_GPU_MAX_PER_FRAME`]). Bounds the burst after a hitch; the surplus is dropped,
+    /// as on the CPU path ([`crate::ParticleEmitter::max_per_frame`]). A frame's total emission
+    /// is additionally capped at the ring capacity.
+    pub max_per_frame: u32,
     /// Internal emission timer.
     pub(crate) timer: f32,
     /// Next ring-buffer slot to emit into.
@@ -89,6 +97,7 @@ impl Default for GpuParticleEmitter {
             gravity: Vec2::ZERO,
             emit_shape: EmitShape::Point,
             emit: true,
+            max_per_frame: DEFAULT_GPU_MAX_PER_FRAME,
             timer: 0.0,
             next_slot: 0,
         }
@@ -126,6 +135,11 @@ pub(crate) fn collect_new_particles(
 ) -> Vec<(u32, GpuParticle)> {
     let mut rng = rand::thread_rng();
     let mut result: Vec<(u32, GpuParticle)> = Vec::new();
+    // `capacity: 0` has no slot to write (and `% 0` panics): emit nothing.
+    if capacity == 0 {
+        return result;
+    }
+    let mut emitted = 0u32;
 
     let emitter_entities: Vec<Entity> = world
         .query::<GpuParticleEmitter>()
@@ -147,16 +161,25 @@ pub(crate) fn collect_new_particles(
             continue;
         }
 
-        emitter.timer += dt;
-        let interval = 1.0 / emitter.spawn_rate.max(0.001);
+        // Same policy as the CPU `ParticleSystem` (closed-form count, infinite-rate guard,
+        // per-emitter cap), plus the ring's own bound: more than `capacity` in one frame would
+        // overwrite this frame's own particles.
+        let count = crate::particle::continuous_spawn_count(
+            &mut emitter.timer,
+            dt,
+            emitter.spawn_rate.max(0.001),
+            emitter.max_per_frame,
+        )
+        .min(capacity.saturating_sub(emitted));
+        emitted += count;
 
-        while emitter.timer >= interval {
-            emitter.timer -= interval;
-
-            let vx = emitter.velocity.x
-                + rng.gen_range(-emitter.velocity_spread.x..=emitter.velocity_spread.x);
-            let vy = emitter.velocity.y
-                + rng.gen_range(-emitter.velocity_spread.y..=emitter.velocity_spread.y);
+        for _ in 0..count {
+            let v = crate::particle::spread_velocity(
+                &mut rng,
+                emitter.velocity,
+                emitter.velocity_spread,
+            );
+            let (vx, vy) = (v.x, v.y);
 
             // Scatter the spawn position over the emit shape (offset from the emitter).
             // `Point` (the default) yields `ZERO` → byte-identical to before.
@@ -177,7 +200,10 @@ pub(crate) fn collect_new_particles(
 
             // Use the shared frame cursor so every emitter gets disjoint slots.
             let slot = *frame_cursor % capacity;
-            *frame_cursor = frame_cursor.wrapping_add(1);
+            // Advance modulo the capacity, not modulo 2^32: a `wrapping_add` at `u32::MAX` jumped
+            // back to slot 0 mid-ring (capacity 3: slots 0,0,1 — an overwrite). `slot < capacity`,
+            // so `slot + 1` cannot overflow.
+            *frame_cursor = (slot + 1) % capacity;
             // Keep the per-emitter counter in sync (for display/debug purposes only).
             emitter.next_slot = emitter.next_slot.wrapping_add(1);
             result.push((slot, particle));
@@ -189,6 +215,84 @@ pub(crate) fn collect_new_particles(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn bounded(name: &str, f: impl FnOnce()) {
+        crate::test_util::bounded(module_path!(), name, f)
+    }
+
+    fn world_with(emitter: GpuParticleEmitter) -> World {
+        let mut world = World::new();
+        let e = world.spawn();
+        world.add_component(e, Transform::default());
+        world.add_component(e, emitter);
+        world
+    }
+
+    /// The CPU path's three guards, on the real `collect_new_particles`: an infinite rate must
+    /// not spin forever, a negative spread must not panic `gen_range`, and a hitch is capped.
+    #[test]
+    fn emission_guards_infinite_rate_negative_spread() {
+        bounded("emission_guards_infinite_rate_negative_spread", || {
+            let mut world = world_with(GpuParticleEmitter {
+                spawn_rate: f32::INFINITY,
+                velocity_spread: Vec2::new(-5.0, -3.0),
+                ..Default::default()
+            });
+            let mut cursor = 0;
+            let out = collect_new_particles(&mut world, 4096, 1.0 / 60.0, &mut cursor);
+            assert!(!out.is_empty() && out.len() as u32 <= DEFAULT_GPU_MAX_PER_FRAME);
+            for (_, p) in &out {
+                assert!(p.vel[0].abs() <= 5.0 && (p.vel[1] - 60.0).abs() <= 3.0);
+            }
+        });
+    }
+
+    /// A 2 s hitch at a high rate must not emit more than the per-frame cap, and never more
+    /// than the ring holds (which would overwrite the frame's own particles).
+    #[test]
+    fn emission_hitch_is_capped() {
+        let mut world = world_with(GpuParticleEmitter {
+            spawn_rate: 10_000.0,
+            ..Default::default()
+        });
+        let mut cursor = 0;
+        let out = collect_new_particles(&mut world, 4096, 2.0, &mut cursor);
+        assert_eq!(out.len() as u32, DEFAULT_GPU_MAX_PER_FRAME);
+        let mut world = world_with(GpuParticleEmitter {
+            spawn_rate: 10_000.0,
+            ..Default::default()
+        });
+        let out = collect_new_particles(&mut world, 16, 2.0, &mut cursor);
+        assert_eq!(out.len(), 16, "never more than the ring capacity per frame");
+    }
+
+    /// The cursor must advance modulo the capacity: at `u32::MAX` a wrapping add went to 0 and
+    /// handed out slots 0,0,1 for capacity 3 — two particles in one slot.
+    #[test]
+    fn cursor_rollover_keeps_slots_distinct() {
+        let mut world = world_with(GpuParticleEmitter {
+            spawn_rate: 3.0,
+            ..Default::default()
+        });
+        let mut cursor = u32::MAX;
+        let out = collect_new_particles(&mut world, 3, 1.0, &mut cursor);
+        let mut slots: Vec<u32> = out.iter().map(|(s, _)| *s).collect();
+        assert_eq!(slots.len(), 3);
+        slots.sort_unstable();
+        assert_eq!(slots, vec![0, 1, 2], "every slot used once");
+        assert!(cursor < 3, "cursor stays within the ring: {cursor}");
+    }
+
+    /// `capacity: 0` must emit nothing instead of panicking on `% 0`.
+    #[test]
+    fn zero_capacity_does_not_panic() {
+        let mut world = world_with(GpuParticleEmitter::default());
+        let mut cursor = 0;
+        let out = collect_new_particles(&mut world, 0, 1.0, &mut cursor);
+        assert!(out.is_empty());
+    }
+
     /// Two emitters must receive disjoint slots when the shared frame cursor is used.
     #[test]
     fn disjoint_slots_across_emitters() {

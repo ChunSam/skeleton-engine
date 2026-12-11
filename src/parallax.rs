@@ -18,6 +18,10 @@ use glam::Vec2;
 /// that moment as the reference) — so just place the sprite where it should sit at the camera's
 /// starting position; no base bookkeeping needed.
 ///
+/// The game may still move the layer itself (bob a cloud, re-place a background): a position
+/// that differs from what the system wrote last frame is read as a game move, and the layer is
+/// re-based by that delta, so the move is kept and parallax continues from there.
+///
 /// Because `ParallaxSystem` is a normal user system, it reads the camera position from the end of
 /// the previous frame (the engine finalizes camera follow/clamp after the user system loop), so a
 /// layer lags the camera by one frame during motion — sub-perceptual for backgrounds. Add
@@ -30,6 +34,8 @@ pub struct ParallaxLayer {
     base: Option<Vec2>,
     /// Camera position at capture time. `None` until first run.
     cam_ref: Option<Vec2>,
+    /// The position the system wrote last run — a `Transform` that differs was moved by the game.
+    written: Option<Vec2>,
 }
 
 impl ParallaxLayer {
@@ -39,6 +45,7 @@ impl ParallaxLayer {
             factor,
             base: None,
             cam_ref: None,
+            written: None,
         }
     }
 
@@ -66,30 +73,34 @@ impl System for ParallaxSystem {
         let entities: Vec<Entity> = world.query::<ParallaxLayer>().map(|(e, _)| e).collect();
         for e in entities {
             // Read factor + capture base/cam_ref lazily from the current Transform/camera.
-            let (factor, base, cam_ref) = {
+            let (factor, base, cam_ref, written) = {
                 let Some(layer) = world.get::<ParallaxLayer>(e) else {
                     continue;
                 };
-                (layer.factor, layer.base, layer.cam_ref)
+                (layer.factor, layer.base, layer.cam_ref, layer.written)
+            };
+            let Some(current) = world.get::<Transform>(e).map(|t| t.position) else {
+                continue;
             };
             let (base, cam_ref) = match (base, cam_ref) {
-                (Some(b), Some(c)) => (b, c),
-                _ => {
-                    let Some(t) = world.get::<Transform>(e) else {
-                        continue;
-                    };
-                    let b = t.position;
-                    if let Some(layer) = world.get_mut::<ParallaxLayer>(e) {
-                        layer.base = Some(b);
-                        layer.cam_ref = Some(cam_pos);
-                    }
-                    (b, cam_pos)
+                (Some(b), Some(c)) => {
+                    // Re-base by any move the game made since our last write, so it is kept
+                    // instead of being overwritten below.
+                    let moved = written.map_or(Vec2::ZERO, |w| current - w);
+                    (b + moved, c)
                 }
+                _ => (current, cam_pos),
             };
             // pos = base + (cam - cam_ref) * (1 - factor)
             let offset = (cam_pos - cam_ref) * (Vec2::ONE - factor);
+            let pos = base + offset;
+            if let Some(layer) = world.get_mut::<ParallaxLayer>(e) {
+                layer.base = Some(base);
+                layer.cam_ref = Some(cam_ref);
+                layer.written = Some(pos);
+            }
             if let Some(t) = world.get_mut::<Transform>(e) {
-                t.position = base + offset;
+                t.position = pos;
             }
         }
     }
@@ -131,6 +142,32 @@ mod tests {
             .get::<Transform>(e)
             .map(|t| t.position)
             .unwrap_or(Vec2::ZERO)
+    }
+
+    /// A game-set move of the layer (e.g. bobbing a cloud, re-placing a background on a level
+    /// change) must be kept, not overwritten by the parallax next frame.
+    #[test]
+    fn game_move_is_respected_and_re_based() {
+        let (mut world, e) =
+            make_world_with_layer(Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(0.5, 1.0));
+        let mut sys = ParallaxSystem;
+        sys.run(&mut world, 0.016);
+        move_camera(&mut world, Vec2::new(100.0, 0.0));
+        sys.run(&mut world, 0.016);
+        assert!((get_pos(&world, e) - Vec2::new(150.0, 0.0)).length() < 1e-4);
+
+        // The game nudges the layer down by 30.
+        world.get_mut::<Transform>(e).unwrap().position.y += 30.0;
+        sys.run(&mut world, 0.016); // camera did not move
+        assert!(
+            (get_pos(&world, e) - Vec2::new(150.0, 30.0)).length() < 1e-4,
+            "game move overwritten: {}",
+            get_pos(&world, e)
+        );
+        // Parallax keeps working from the new base.
+        move_camera(&mut world, Vec2::new(200.0, 0.0));
+        sys.run(&mut world, 0.016);
+        assert!((get_pos(&world, e) - Vec2::new(200.0, 30.0)).length() < 1e-4);
     }
 
     /// factor = 1.0 (world-locked): moving the camera does not change the entity's position.

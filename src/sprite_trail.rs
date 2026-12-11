@@ -50,7 +50,9 @@ const GHOST_Z_OFFSET: f32 = 0.1;
 /// ```
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpriteTrail {
-    /// Seconds between ghost snapshots. `<= 0` emits one ghost every frame.
+    /// Seconds between ghost snapshots. `<= 0` emits one ghost every frame. Spacing follows this
+    /// value at any frame rate up to one ghost per frame (a frame longer than `interval` still
+    /// emits just one).
     pub interval: f32,
     /// Each ghost's lifetime in seconds — it fades from its start alpha to `0` over this span.
     pub lifetime: f32,
@@ -118,7 +120,8 @@ impl SpriteTrailGhost {
 
     /// Whether the ghost has fully faded — [`SpriteTrailSystem`] despawns it the frame this is true.
     pub fn is_finished(&self) -> bool {
-        self.elapsed >= self.lifetime
+        // A NaN lifetime counts as finished (`x >= NaN` is false, which kept the ghost forever).
+        self.elapsed >= self.lifetime || self.lifetime.is_nan()
     }
 }
 
@@ -142,7 +145,15 @@ impl System for SpriteTrailSystem {
             if !due {
                 continue;
             }
-            trail.elapsed = 0.0;
+            // Carry the remainder (`-= interval`, kept in `0..interval` by `%`) instead of resetting
+            // to 0: a reset rounded every gap up to a whole frame, so a 0.045 s trail spaced its
+            // ghosts 0.05 s apart at 60 fps and 0.067 s at 30. The `%` drops whole intervals a
+            // hitch piled up — still at most one ghost per frame, and no backlog afterwards.
+            trail.elapsed = if trail.interval > 0.0 {
+                trail.elapsed % trail.interval
+            } else {
+                0.0
+            };
             let mut ghost_tf = transform.clone();
             ghost_tf.z -= GHOST_Z_OFFSET;
             let base_alpha = sprite.color.a * trail.start_alpha.clamp(0.0, 1.0);
@@ -205,6 +216,50 @@ mod tests {
     /// Count ghost entities (those with a `SpriteTrailGhost`).
     fn ghost_count(world: &mut World) -> usize {
         world.query::<SpriteTrailGhost>().count()
+    }
+
+    /// Ghost spacing must follow `interval`, not the frame rate: over 1 s a 0.045 s trail drops
+    /// ~22 ghosts at 60 fps and at 30 fps alike (a reset-to-0 accumulator gave 20 and 15).
+    #[test]
+    fn spacing_is_frame_rate_independent() {
+        for fps in [60u32, 30] {
+            let mut world = World::new();
+            mover(&mut world, SpriteTrail::new(0.045, 10.0));
+            for _ in 0..fps {
+                SpriteTrailSystem.run(&mut world, 1.0 / fps as f32);
+            }
+            let n = ghost_count(&mut world);
+            assert!((21..=23).contains(&n), "{fps} fps: {n} ghosts, want ~22");
+        }
+    }
+
+    /// A long hitch must not leave a backlog that emits a ghost on every following frame.
+    #[test]
+    fn hitch_does_not_burst() {
+        let mut world = World::new();
+        mover(&mut world, SpriteTrail::new(0.045, 10.0));
+        SpriteTrailSystem.run(&mut world, 2.0);
+        assert_eq!(ghost_count(&mut world), 1, "at most one ghost per frame");
+        for _ in 0..2 {
+            SpriteTrailSystem.run(&mut world, 1.0 / 60.0);
+        }
+        assert!(ghost_count(&mut world) <= 2, "no backlog after the hitch");
+    }
+
+    /// A NaN lifetime must still despawn the ghost instead of keeping it forever.
+    #[test]
+    fn nan_lifetime_ghost_despawns() {
+        let mut world = World::new();
+        mover(&mut world, SpriteTrail::new(0.0, f32::NAN));
+        SpriteTrailSystem.run(&mut world, 0.016);
+        SpriteTrailSystem.run(&mut world, 0.016);
+        let mut trail_off = world
+            .query::<SpriteTrail>()
+            .map(|(e, _)| e)
+            .collect::<Vec<_>>();
+        world.remove_component::<SpriteTrail>(trail_off.pop().unwrap());
+        SpriteTrailSystem.run(&mut world, 0.016);
+        assert_eq!(ghost_count(&mut world), 0);
     }
 
     #[test]

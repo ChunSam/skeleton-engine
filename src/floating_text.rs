@@ -161,7 +161,8 @@ impl FloatingText {
     /// Whether the text has lived its full lifetime — [`FloatingTextSystem`] despawns the entity the
     /// frame this becomes true.
     pub fn is_finished(&self) -> bool {
-        self.elapsed >= self.lifetime
+        // A NaN lifetime counts as finished (`x >= NaN` is false, which kept the text forever).
+        self.elapsed >= self.lifetime || self.lifetime.is_nan()
     }
 }
 
@@ -272,6 +273,20 @@ mod tests {
 
     fn spawn(world: &mut World, ft: FloatingText, pos: Vec2) -> Entity {
         spawn_floating_text(world, pos, ft)
+    }
+
+    /// A NaN lifetime must still despawn the text instead of drawing it forever.
+    #[test]
+    fn nan_lifetime_despawns() {
+        let mut world = World::new();
+        world.insert_resource(TextQueue::default());
+        let e = spawn(
+            &mut world,
+            FloatingText::new("+1").with_lifetime(f32::NAN),
+            Vec2::ZERO,
+        );
+        FloatingTextSystem.run(&mut world, 0.016);
+        assert!(!world.is_alive(e));
     }
 
     #[test]

@@ -240,7 +240,9 @@ fix-now rows and 6 of its 10 backlog rows in v0.161.1; group 5's 3 fix-now rows 
 its 10 backlog rows in v0.162.0 (a fifth did not reproduce); group 6's 2 fix-now rows and 8 of
 its 12 backlog rows in v0.163.0 (two more pinned as-is); group 7's 3 fix-now rows and 9 of
 its 12 backlog rows in v0.164.0 (one more pinned as-is); group 8's 2 fix-now rows and 8 of
-its 11 backlog rows in v0.164.1.**
+its 11 backlog rows in v0.164.1; group 9's 3 fix-now rows and 5 of
+its 9 backlog rows in v0.165.0, which also filed one new fix-now row (text vs sprite colour
+space). All nine groups have now shipped the fix-now rows they were filed with.**
 
 **The 2026-09-11 audio review closed in v0.159.5, all 9 rows**, including the measured crossfade
 fix; the later channel-transition analysis finding is fixed too. The editor continuation
@@ -679,7 +681,7 @@ a state whose clip is already playing restarts it; crossfades now emit the incom
 | **(UNMEASURED)** Per-frame `Vec`s, and take/re-add of the timeline component per entity. | `src/timeline.rs:299-380`, `src/skeletal.rs:205, 209-246` | `tests/per_frame_alloc.rs` |
 | **(UNMEASURED)** `anim_effect` deep-copies its binding table on every frame with events. | `src/anim_effect.rs:180-182` | `tests/per_frame_alloc.rs` |
 
-### Open — the 2026-12-08 effects review (group 9 + leftovers)
+### Fix-now closed in v0.165.0 — the 2026-12-08 effects review (group 9 + leftovers)
 
 Group 9 of the same plan plus its leftovers: **15 files / 4,141 lines** (`src/particle/*`,
 `gpu_particle.rs`, `hit_flash.rs`, `sprite_trail.rs`, `effect.rs`, `floating_text.rs`,
@@ -691,26 +693,38 @@ are filed.
 ⚠️ **Every row is read-derived; none was reproduced.** All three fix-now rows were re-read by a
 second session — marked *(re-read)*.
 
-**Fix now — wrong behaviour (3)**
+**Fix now — wrong behaviour (3) — all closed in v0.165.0**, plus five of the nine backlog rows; the
+text-measurer rebuild was made and then **reverted** after review (the renderer keeps the old font,
+so measuring with the new one desynchronised layout from drawing — now documented as build-once).
+Each fix has a unit test seen to fail with the fix reverted, bar `floating_text`'s NaN case (failed
+before the fix, not re-sabotaged). Two Codex passes also fixed two pre-existing emission bugs: a
+huge finite rate turned the shared timer infinite and stopped emission, and the GPU ring cursor
+overwrote slots on rollover.
+
+**🆕 Fix now — filed by this group's review, not fixed (1)**
 
 | Item | Where | What settles it |
 |---|---|---|
-| *(re-read)* **GPU emission lacks all three guards the CPU path has** (`particle/mod.rs:351-367, 379`): an infinite `spawn_rate` makes the interval 0 and the `while` never ends; there is no `max_per_frame`, so a 2 s hitch floods the 4096-slot ring and overwrites itself; and a negative `velocity_spread` panics `gen_range` (no `abs()`). `capacity: 0` panics on `% 0`. The existing test imitates the cursor maths instead of calling the function. | `src/gpu_particle.rs:151-159` | Unit test on `collect_new_particles` with a negative spread and infinite rate. Hang-shaped — bound it first |
-| *(re-read)* **Data-driven `Flash` re-adds `HitFlash` on every event**, and `HitFlash` captures the sprite's *current* colour as its base on first run — so a re-flash mid-fade records a half-white base. Repeated hits (standing in a damage zone) leave the sprite permanently white. Both games guard with `get::<HitFlash>().is_none()` (`survivor_game.rs:699`, `platformer_game.rs:617`); the data path does not. | `src/effect.rs:191-192`, `hit_flash.rs:119` | Unit test: re-apply mid-fade, run out, colour restored |
-| *(re-read)* **Nine-slice borders larger than the panel overflow it.** Only the centre collapses to 0; the borders keep full size and are laid out from the left, so a 100-wide panel with 80 borders draws from −50 to 110. The test checks only positive sizes. Reachable by shrinking `rpg_quest_game`'s dialogue panel. | `src/nine_slice.rs:106-108, 118-120` | Unit test: every sub-quad within `[-w/2, w/2]` |
-
-**Backlog (9)**
+| **Text and sprites render the same `Color` at different brightness.** glyphon's `TextAtlas::new` is `ColorMode::Accurate`, which treats the colour bytes as sRGB and converts to linear in its vertex shader (glyphon 0.11 `shader.wgsl:85-89`, `text_render.rs:616`); the sprite shader writes `Color` floats straight to an sRGB target, i.e. as linear. Opaque gray 0.5 → ~128/255 as text, ~188/255 as a sprite. Read-derived from source, confirmed by a Codex pass; not yet seen on screen. Fixing it changes every text colour, so it needs its own decision. | `src/renderer/text/renderer.rs:316`, `color.rs`, `context.rs:150` | Render test or `ENGINE_CAPTURE` of a gray sprite beside gray text, then pick one colour space |
 
 | Item | Where | What settles it |
 |---|---|---|
-| UV borders summing past 1 give a negative centre UV width while the positional centre survives — a flipped sample. | `src/nine_slice.rs:129-150` | Unit test |
-| **(HYPOTHESIS)** Sprites pass `Color` floats straight to the shader; text passes `to_u8()` to glyphon. If glyphon treats those as sRGB, the same `Color` renders at different brightness. glyphon's handling unchecked. | `src/renderer/text/renderer.rs:316` vs `color.rs`, `context.rs:150` | GPU render job, or eyes |
-| The text measurer is built once and never rebuilt when `ExtraFonts`/`FontData` change; it also shapes at unscaled size while the renderer shapes at DPR-scaled size, so hinting can disagree. | `src/text_measure.rs:193-197` | Unit test |
-| A NaN particle lifetime never expires (`age >= NaN` is false); colour lerp goes NaN. | `src/particle/mod.rs:258` | Unit test |
-| Sprite trail resets its accumulator to 0 instead of `-= interval`, so spacing depends on frame rate (0.045 s asks, 0.05 s at 60 fps, 0.067 s at 30); a NaN lifetime never expires. | `src/sprite_trail.rs:145` | Unit test |
-| NaN `secs`/`lifetime` never finish `HitFlash` / floating text. | `src/hit_flash.rs:100`, `src/floating_text.rs:164` | Unit test |
-| Equal-y entities get equal z, so their order depends on the renderer's sort stability (unchecked) — possible flicker. | `src/ysort.rs:54` | Eyes |
-| Parallax records base position and camera anchor once, then overwrites any later move by the game; there is no wrap. | `src/parallax.rs:80-86` | Unit test |
+| ~~*(re-read)* **GPU emission lacks all three guards the CPU path has** (`particle/mod.rs:351-367, 379`): an infinite `spawn_rate` makes the interval 0 and the `while` never ends; there is no `max_per_frame`, so a 2 s hitch floods the 4096-slot ring and overwrites itself; and a negative `velocity_spread` panics `gen_range` (no `abs()`). `capacity: 0` panics on `% 0`. The existing test imitates the cursor maths instead of calling the function.~~ **DONE v0.165.0** — shared policy, `max_per_frame`, capacity guards, cursor modulo capacity. Tests `emission_guards_infinite_rate_negative_spread` (child process), `emission_hitch_is_capped`, `zero_capacity_does_not_panic`, `cursor_rollover_keeps_slots_distinct`, `huge_rate_keeps_emitting_every_frame` | `src/gpu_particle.rs:151-159` | Unit test on `collect_new_particles` with a negative spread and infinite rate. Hang-shaped — bound it first |
+| ~~*(re-read)* **Data-driven `Flash` re-adds `HitFlash` on every event**, and `HitFlash` captures the sprite's *current* colour as its base on first run — so a re-flash mid-fade records a half-white base. Repeated hits (standing in a damage zone) leave the sprite permanently white. Both games guard with `get::<HitFlash>().is_none()` (`survivor_game.rs:699`, `platformer_game.rs:617`); the data path does not.~~ **DONE v0.165.0** — `add_or_retrigger` keeps the base. Test `reflash_mid_fade_restores_original_color` | `src/effect.rs:191-192`, `hit_flash.rs:119` | Unit test: re-apply mid-fade, run out, colour restored |
+| ~~*(re-read)* **Nine-slice borders larger than the panel overflow it.** Only the centre collapses to 0; the borders keep full size and are laid out from the left, so a 100-wide panel with 80 borders draws from −50 to 110. The test checks only positive sizes. Reachable by shrinking `rpg_quest_game`'s dialogue panel.~~ **DONE v0.165.0** — `fit_borders`. Test `oversized_borders_stay_inside_the_panel` | `src/nine_slice.rs:106-108, 118-120` | Unit test: every sub-quad within `[-w/2, w/2]` |
+
+**Backlog (9) — five closed in v0.165.0, two investigated; open: measurer DPR/hinting, per-frame allocations**
+
+| Item | Where | What settles it |
+|---|---|---|
+| ~~UV borders summing past 1 give a negative centre UV width while the positional centre survives — a flipped sample.~~ **DONE v0.165.0** — same `fit_borders`. Test `oversized_uv_borders_never_go_negative` | `src/nine_slice.rs:129-150` | Unit test |
+| ~~**(HYPOTHESIS)** Sprites pass `Color` floats straight to the shader; text passes `to_u8()` to glyphon. If glyphon treats those as sRGB, the same `Color` renders at different brightness. glyphon's handling unchecked.~~ **CONFIRMED by source v0.165.0** — promoted to the 🆕 fix-now row above | `src/renderer/text/renderer.rs:316` vs `color.rs`, `context.rs:150` | GPU render job, or eyes |
+| ~~The text measurer is built once and never rebuilt when `ExtraFonts`/`FontData` change; it also shapes at unscaled size while the renderer shapes at DPR-scaled size, so hinting can disagree.~~ **DOCUMENTED v0.165.0** — rebuilding only the measurer desynchronised it from the renderer; both are build-once, a font change needs a restart. Pinned by `measurer_is_built_once_and_ignores_later_font_changes`. DPR/hinting half still open | `src/text_measure.rs:193-197` | Unit test |
+| ~~A NaN particle lifetime never expires (`age >= NaN` is false); colour lerp goes NaN.~~ **DONE v0.165.0**. Test `nan_lifetime_particle_expires` | `src/particle/mod.rs:258` | Unit test |
+| ~~Sprite trail resets its accumulator to 0 instead of `-= interval`, so spacing depends on frame rate (0.045 s asks, 0.05 s at 60 fps, 0.067 s at 30); a NaN lifetime never expires.~~ **DONE v0.165.0** — `elapsed % interval`, one ghost per frame max. Tests `spacing_is_frame_rate_independent`, `hitch_does_not_burst`, `nan_lifetime_ghost_despawns` | `src/sprite_trail.rs:145` | Unit test |
+| ~~NaN `secs`/`lifetime` never finish `HitFlash` / floating text.~~ **DONE v0.165.0**. Tests `nan_secs_finishes`, `nan_lifetime_despawns` | `src/hit_flash.rs:100`, `src/floating_text.rs:164` | Unit test |
+| ~~Equal-y entities get equal z, so their order depends on the renderer's sort stability (unchecked) — possible flicker.~~ **INVESTIGATED v0.165.0** — the renderer's `(layer, z, order)` key is a total order, so sort stability is moot; `order` is ECS query order, stable frame to frame but reshuffled when an entity changes archetype (e.g. a `HitFlash` added/removed) — one swap, not flicker | `src/ysort.rs:54` | Eyes |
+| ~~Parallax records base position and camera anchor once, then overwrites any later move by the game; there is no wrap.~~ **DONE v0.165.0** — external moves re-base the layer. Test `game_move_is_respected_and_re_based` | `src/parallax.rs:80-86` | Unit test |
 | **(UNMEASURED)** Per-frame `Vec`s and string clones; `lookup_emitter` builds a sorted name list per lookup. | `src/particle/mod.rs:241-315`, `src/gpu_particle.rs:128-133`, `src/floating_text.rs:208-225`, `src/effect.rs:115-117` | `tests/per_frame_alloc.rs` |
 
 ### Recorded gap — the 2026-09-01 timing-check review's missing list

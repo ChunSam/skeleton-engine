@@ -4,6 +4,31 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.165.0
+
+### Effects: guarded GPU emission, steady hit flashes, fitted nine-slices
+
+Fixes the three fix-now rows and six backlog rows of the 2026-12-08 effects review (group 9 in
+`docs/NEXT_WORK.md`); one more was reverted after review and is documented instead.
+
+- **GPU particle emission has the CPU path's guards.** An infinite `spawn_rate` hung, a negative
+  `velocity_spread` and `capacity: 0` panicked, and a hitch could overwrite the whole ring. Both
+  paths now share one emission policy; new `GpuParticleEmitter::max_per_frame` (default
+  `DEFAULT_GPU_MAX_PER_FRAME`, 1024) caps a frame, which never emits more than the ring holds, and
+  the ring cursor wraps modulo capacity (a rollover overwrote slots). A huge finite rate no longer
+  turns the emission timer infinite and stops emission for good.
+- **A re-flash keeps the original colour.** A data-driven `Flash` re-applied mid-fade captured a
+  half-white base, so standing in a damage zone left a sprite white.
+- **Nine-slice borders fit the panel.** Oversized borders — and UV borders summing past 1 — are
+  scaled down proportionally instead of overflowing or sampling a flipped centre.
+- **Sprite trail spacing is frame-rate independent** (it was 0.05 s at 60 fps and 0.067 s at
+  30 fps for a 0.045 s interval), without a burst after a hitch.
+- **Parallax respects a move made by the game** instead of overwriting it the next frame.
+- NaN lifetimes and durations now finish: particles, trail ghosts, `HitFlash`, floating text.
+- Documented, unchanged: the text measurer, like the text renderer, reads fonts once at startup —
+  a later font change needs a restart (rebuilding only the measurer made layout disagree with
+  the drawn text).
+
 ## 0.164.1
 
 ### Animation: restarting self-transitions, crossfade events, no NaN panics
