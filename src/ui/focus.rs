@@ -101,7 +101,7 @@ pub struct FocusRingStyle {
 impl Default for FocusRingStyle {
     fn default() -> Self {
         Self {
-            color: Color::rgba(1.0, 0.85, 0.3, 1.0),
+            color: Color::rgba(1.0, 0.931, 0.584, 1.0),
             thickness: 3.0,
             corner_radius: 0.0,
             enabled: true,

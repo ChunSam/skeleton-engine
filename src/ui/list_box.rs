@@ -70,13 +70,13 @@ impl Default for ListBox {
             scroll_offset: 0.0,
             row_height: 28.0,
             font_size: 16.0,
-            bg_color: Color::rgba(0.10, 0.11, 0.15, 1.0),
+            bg_color: Color::rgba(0.349, 0.366, 0.424, 1.0),
             hover_color: Color::rgba(1.0, 1.0, 1.0, 0.06),
-            selected_color: Color::rgba(0.24, 0.46, 0.78, 0.85),
+            selected_color: Color::rgba(0.527, 0.708, 0.896, 0.85),
             text_color: Color::rgba_u8(212, 214, 222, 255),
             corner_radius: 6.0,
             border: 1.0,
-            border_color: Color::rgba(0.34, 0.36, 0.44, 1.0),
+            border_color: Color::rgba(0.618, 0.634, 0.694, 1.0),
         }
     }
 }

@@ -67,9 +67,9 @@ impl Switch {
             label: label.into(),
             track_width: 46.0,
             track_height: 24.0,
-            on_color: Color::rgba(0.28, 0.56, 0.90, 1.0),
-            off_color: Color::rgba(0.24, 0.25, 0.30, 1.0),
-            knob_color: Color::rgba_u8(235, 237, 242, 255),
+            on_color: Color::rgba(0.566, 0.774, 0.955, 1.0),
+            off_color: Color::rgba(0.527, 0.537, 0.584, 1.0),
+            knob_color: Color::rgba_u8(246, 247, 249, 255),
             text_color: Color::rgba_u8(210, 210, 220, 255),
             font_size: 16.0,
         }

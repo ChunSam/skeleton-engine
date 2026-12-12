@@ -57,8 +57,8 @@ impl Default for RadioGroup {
         Self {
             items: Vec::new(),
             selected: 0,
-            circle_color: Color::rgba(0.50, 0.52, 0.62, 1.0),
-            fill_color: Color::rgba(0.28, 0.56, 0.90, 1.0),
+            circle_color: Color::rgba(0.735, 0.748, 0.809, 1.0),
+            fill_color: Color::rgba(0.566, 0.774, 0.955, 1.0),
             hover_color: Color::rgba(1.0, 1.0, 1.0, 0.06),
             text_color: Color::rgba_u8(210, 210, 220, 255),
             font_size: 16.0,

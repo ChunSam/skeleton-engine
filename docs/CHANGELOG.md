@@ -35,9 +35,12 @@ everywhere: `0.5` reads back as `#808080`.
   dark tones.
 - **The five bundled games keep their look**: their sprite, UI, debug-draw, light, particle and
   clear colours (and `town.scene.ron`) were re-encoded with `linear_to_srgb`; two computed ramps
-  use `Color::linear` instead. Headless captures at frame 90 match the old build within one level,
-  except survivor's kill-burst debris, which uses the engine's `ParticleEmitter::burst()` default
-  colours — engine defaults (widget themes, particle presets) are not re-encoded here.
+  use `Color::linear` instead. Headless captures at frame 90 match the old build within one level
+  (survivor's debris scatter differs only by random placement).
+- **Engine default colours keep their look**: the non-text defaults of every UI widget theme
+  (button, slider, checkbox, switch, tabs, list box, panel, tooltip, …), the focus ring, the CPU
+  and GPU particle burst presets, the collision debug fill, and the editor's bounds, navmesh and
+  gizmo overlays were re-encoded with `linear_to_srgb`. Default text colours are unchanged.
 - New render test `text_sprite_and_ui_rect_share_one_gray` draws gray `0.5` as text, a sprite and
   a UI rect side by side and requires all three at 128±2; with the old sprite path it fails at 187.
 

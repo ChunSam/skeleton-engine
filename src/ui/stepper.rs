@@ -77,13 +77,13 @@ impl Default for Stepper {
             step: 1.0,
             decimals: 0,
             font_size: 16.0,
-            bg_color: Color::rgba(0.10, 0.11, 0.15, 1.0),
-            button_color: Color::rgba(0.20, 0.22, 0.28, 1.0),
-            button_hover_color: Color::rgba(0.30, 0.34, 0.44, 1.0),
+            bg_color: Color::rgba(0.349, 0.366, 0.424, 1.0),
+            button_color: Color::rgba(0.485, 0.506, 0.566, 1.0),
+            button_hover_color: Color::rgba(0.584, 0.618, 0.694, 1.0),
             text_color: Color::rgba_u8(212, 214, 222, 255),
             corner_radius: 6.0,
             border: 1.0,
-            border_color: Color::rgba(0.34, 0.36, 0.44, 1.0),
+            border_color: Color::rgba(0.618, 0.634, 0.694, 1.0),
         }
     }
 }

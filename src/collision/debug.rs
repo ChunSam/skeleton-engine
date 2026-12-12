@@ -86,7 +86,7 @@ impl System for CollisionDebugSystem {
                 dbg.rect_filled_z(
                     aabb_min,
                     aabb_max,
-                    crate::color::Color::rgba(0.0, 1.0, 0.2, 0.25),
+                    crate::color::Color::rgba(0.0, 1.0, 0.485, 0.25),
                     999.0,
                 );
             }

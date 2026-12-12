@@ -62,7 +62,7 @@ impl ScrollView {
             item_height: 24.0,
             font_size: 14.0,
             color: Color::rgba_u8(200, 200, 200, 255),
-            background_color: Color::rgba(0.10, 0.10, 0.15, 1.0),
+            background_color: Color::rgba(0.349, 0.349, 0.424, 1.0),
         }
     }
 

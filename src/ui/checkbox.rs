@@ -78,9 +78,9 @@ impl CheckBox {
         Self {
             checked: false,
             label: label.into(),
-            checked_color: Color::rgba(0.28, 0.56, 0.90, 1.0),
-            unchecked_color: Color::rgba(0.18, 0.18, 0.22, 1.0),
-            border_color: Color::rgba(0.50, 0.52, 0.62, 1.0),
+            checked_color: Color::rgba(0.566, 0.774, 0.955, 1.0),
+            unchecked_color: Color::rgba(0.461, 0.461, 0.506, 1.0),
+            border_color: Color::rgba(0.735, 0.748, 0.809, 1.0),
             text_color: Color::rgba_u8(210, 210, 220, 255),
             font_size: 16.0,
             box_size: 20.0,

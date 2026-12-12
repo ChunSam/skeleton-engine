@@ -77,7 +77,7 @@ impl Default for Tooltip {
             fade_secs: DEFAULT_TOOLTIP_FADE_SECS,
             font_size: 14.0,
             text_color: Color::rgba(0.95, 0.95, 0.97, 1.0),
-            bg_color: Color::rgba(0.09, 0.09, 0.12, 0.95),
+            bg_color: Color::rgba(0.332, 0.332, 0.381, 0.95),
             corner_radius: 4.0,
             border: 0.0,
             border_color: Color::rgba(1.0, 1.0, 1.0, 0.25),
