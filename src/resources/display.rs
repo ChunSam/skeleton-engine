@@ -153,11 +153,14 @@ impl DisplayScaleFactor {
 /// `<canvas id="...">`.
 pub const DEFAULT_CANVAS_ID: &str = "game-canvas";
 
-/// Default window background clear color (RGBA, wgpu linear-space f64).
+/// Default window background clear color (RGBA, sRGB-encoded like [`WindowConfig::clear_color`]).
+///
+/// v0.166.0 re-encoded the old linear `[0.08, 0.08, 0.12]` so the default background looks
+/// exactly as it did; it still matches the editor letterbox (`EDITOR_SURFACE_CLEAR`).
 ///
 /// Single source of truth for [`WindowConfig::default`] and the clear-pass fallback used when
 /// no [`WindowConfig`] resource is present.
-pub const DEFAULT_CLEAR_COLOR: [f64; 4] = [0.08, 0.08, 0.12, 1.0];
+pub const DEFAULT_CLEAR_COLOR: [f64; 4] = [0.3133, 0.3133, 0.3811, 1.0];
 
 /// Default window / viewport width in logical pixels. Single source of truth shared by
 /// [`WindowConfig::default`] and [`ViewportSize::default`] so the two can't drift apart.
@@ -171,7 +174,9 @@ pub struct WindowConfig {
     pub width: u32,
     pub height: u32,
     pub title: String,
-    /// Background clear color (RGBA, wgpu linear-space f64).
+    /// Background clear color (RGBA), **sRGB-encoded as authored** like [`Color`](crate::Color):
+    /// `[0.5, 0.5, 0.5, 1.0]` reads back as `#808080`. Converted to linear for the GPU at clear
+    /// time (v0.166.0; before that the value was used as linear).
     pub clear_color: [f64; 4],
 }
 

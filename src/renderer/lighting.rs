@@ -453,14 +453,14 @@ impl LightingRenderer {
                 position_ndc,
                 radius_ndc,
                 intensity: light.intensity,
-                color: light.color.to_rgb(),
+                color: light.color.to_linear_rgb(),
                 light_height: light.light_height,
             };
             light_count += 1;
         }
 
         let header = LightingHeader {
-            ambient_color: ambient.color.to_rgb(),
+            ambient_color: ambient.color.to_linear_rgb(),
             ambient_intensity: ambient.intensity,
             light_count,
             // The shader measures light distance in WINDOW UV space, and `radius_ndc` above was

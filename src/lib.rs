@@ -124,7 +124,7 @@ pub use camera::{Camera, DEFAULT_LOOKAHEAD_SPEED};
 pub use collision::{
     Collider, CollisionDebugSystem, CollisionGridSystem, CollisionLayer, DebugConfig, SpatialGrid,
 };
-pub use color::Color;
+pub use color::{linear_to_srgb, srgb_to_linear, Color};
 pub use components::{
     Hidden, OffscreenCamera, PointLight, RenderLayer, Sprite, SpriteFlip, Transform,
 };

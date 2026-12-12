@@ -4,6 +4,38 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.166.0
+
+### Color: one colour space — sRGB as authored, on every pass
+
+**Breaking (visual).** The same `Color` used to draw at two brightnesses: text (glyphon,
+`ColorMode::Accurate`) read it as sRGB, while the sprite and UI shaders wrote it to the sRGB
+surface as if it were linear. Gray `0.5` showed as **128** in text and **188** on a sprite or UI
+rect (measured on lavapipe: 128 vs 187). `Color` now means what a paint program's picker means
+everywhere: `0.5` reads back as `#808080`.
+
+- **`Color` is sRGB-encoded as authored.** Sprites, nine-slices, sprite batches, UI rects and
+  images, GPU particles (`color_start`/`color_end`), point and ambient light colours, the fade
+  overlay and the scene-transition colour are converted to linear at the GPU boundary. Text is
+  unchanged — it already behaved this way. Alpha is plain coverage and is never converted.
+  `Color` tweens still blend the stored sRGB values, as before.
+- **`WindowConfig::clear_color` and `RenderTarget::clear_color` are sRGB too**, converted to
+  linear at clear time. `DEFAULT_CLEAR_COLOR` was re-encoded (`[0.08, 0.08, 0.12]` →
+  `[0.3133, 0.3133, 0.3811]`) so the default background looks the same and still matches the
+  editor letterbox.
+- **New API:** `Color::linear(r, g, b, a)` builds a colour from linear values — a physical quantity
+  or an HDR intensity above 1.0 — and stores it encoded so it round-trips exactly.
+  `Color::to_linear_array()` / `to_linear_rgb()` give the GPU-side values. Free functions
+  `srgb_to_linear` / `linear_to_srgb` (re-exported at the crate root) extend the sRGB curve past
+  1.0 and mirror negatives, so HDR values survive.
+- **Migrating:** a colour written before 0.166.0 that you want to keep looking the same on a
+  sprite, UI rect, particle, light, fade/transition or clear colour: replace each rgb channel `v`
+  with `linear_to_srgb(v)` (`0.5` → `0.735`, `0.2` → `0.484`, `0.05` → `0.248`), or simply write
+  `Color::linear(v…)`. Text colours need no change. Old values now look darker, most of all in
+  dark tones.
+- New render test `text_sprite_and_ui_rect_share_one_gray` draws gray `0.5` as text, a sprite and
+  a UI rect side by side and requires all three at 128±2; with the old sprite path it fails at 187.
+
 ## 0.165.0
 
 ### Effects: guarded GPU emission, steady hit flashes, fitted nine-slices

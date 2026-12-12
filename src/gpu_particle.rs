@@ -192,8 +192,8 @@ pub(crate) fn collect_new_particles(
                 max_life: emitter.lifetime,
                 size: emitter.size,
                 _pad: 0.0,
-                color_start: emitter.color_start.to_array(),
-                color_end: emitter.color_end.to_array(),
+                color_start: emitter.color_start.to_linear_array(),
+                color_end: emitter.color_end.to_linear_array(),
                 gravity: [emitter.gravity.x, emitter.gravity.y],
                 _pad2: [0.0, 0.0],
             };

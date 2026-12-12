@@ -92,12 +92,12 @@ impl App {
 
             // ③ Clear the RT — use per-target color if set, else inherit WindowConfig::clear_color.
             {
-                let [cr, cg, cb, ca] = rt_clear_color.unwrap_or_else(|| {
+                let clear = super::clear_color_to_wgpu(rt_clear_color.unwrap_or_else(|| {
                     world
                         .resource::<WindowConfig>()
                         .map(|c| c.clear_color)
                         .unwrap_or([0.0, 0.0, 0.0, 1.0])
-                });
+                }));
                 let _pass = oenc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("offscreen clear"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -105,12 +105,7 @@ impl App {
                         resolve_target: None,
                         depth_slice: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: cr,
-                                g: cg,
-                                b: cb,
-                                a: ca,
-                            }),
+                            load: wgpu::LoadOp::Clear(clear),
                             store: wgpu::StoreOp::Store,
                         },
                     })],

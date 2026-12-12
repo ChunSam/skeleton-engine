@@ -266,11 +266,12 @@ impl App {
         };
 
         // Step 1: Clear background
-        let [cr, cg, cb, ca] = self
-            .world
-            .resource::<WindowConfig>()
-            .map(|c| c.clear_color)
-            .unwrap_or(DEFAULT_CLEAR_COLOR);
+        let clear = super::clear_color_to_wgpu(
+            self.world
+                .resource::<WindowConfig>()
+                .map(|c| c.clear_color)
+                .unwrap_or(DEFAULT_CLEAR_COLOR),
+        );
         {
             let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("clear pass"),
@@ -279,12 +280,7 @@ impl App {
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: cr,
-                            g: cg,
-                            b: cb,
-                            a: ca,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -713,7 +709,7 @@ impl App {
                 self.world.resource::<crate::resources::FadeTransition>(),
             ) {
                 if fade.alpha > 0.001 {
-                    fr.update(&gpu.queue, fade.color.to_rgb(), fade.alpha);
+                    fr.update(&gpu.queue, fade.color.to_linear_rgb(), fade.alpha);
                     // Fade covers the game scene; in docked mode that's the offscreen texture.
                     fr.run_pass(&mut enc, scene_target);
                 }
@@ -743,13 +739,12 @@ impl App {
                     // elliptical. Only the iris styles carry an aspect at all; fade and wipe are
                     // axis-aligned and looked fine, which is why it went unnoticed.
                     let aspect = scene_target_w as f32 / scene_target_h.max(1) as f32;
-                    let c = t.color;
                     tr.update(
                         &gpu.queue,
                         t.coverage,
                         t.style.shader_index(),
                         aspect,
-                        [c.r, c.g, c.b, c.a],
+                        t.color.to_linear_array(),
                     );
                     tr.run_pass(&mut enc, scene_target);
                 }

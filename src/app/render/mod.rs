@@ -20,12 +20,29 @@ mod docked;
 /// Clear color for the docked-editor surface (the area egui draws the editor chrome onto, both
 /// the warm-up placeholder and the post-scene docked clear).
 ///
-/// Holds the same value as [`DEFAULT_CLEAR_COLOR`](crate::resources::DEFAULT_CLEAR_COLOR) but is
+/// Shows the same color as [`DEFAULT_CLEAR_COLOR`](crate::resources::DEFAULT_CLEAR_COLOR) but is
 /// intentionally a separate constant: a game changing its own `WindowConfig::clear_color` should
-/// not repaint the editor letterbox to match.
+/// not repaint the editor letterbox to match. Unlike `clear_color` this is a raw `wgpu::Color`,
+/// i.e. LINEAR — `0.08` here is the `0.3133` sRGB that `DEFAULT_CLEAR_COLOR` stores.
 const EDITOR_SURFACE_CLEAR: wgpu::Color = wgpu::Color {
     r: 0.08,
     g: 0.08,
     b: 0.12,
     a: 1.0,
 };
+
+/// `WindowConfig::clear_color` / `RenderTarget::clear_color` → the clear value wgpu wants.
+///
+/// Those fields are sRGB-encoded as authored, like [`Color`](crate::Color) (v0.166.0), while a
+/// wgpu clear value is linear on every target the engine renders to — an sRGB surface encodes it
+/// on store, a float/linear RT stores it as-is, which is also what the sprite shader writes there.
+/// Alpha is coverage and passes through.
+pub(crate) fn clear_color_to_wgpu([r, g, b, a]: [f64; 4]) -> wgpu::Color {
+    let lin = |c: f64| crate::color::srgb_to_linear(c as f32) as f64;
+    wgpu::Color {
+        r: lin(r),
+        g: lin(g),
+        b: lin(b),
+        a,
+    }
+}

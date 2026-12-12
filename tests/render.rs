@@ -403,6 +403,100 @@ fn hud_text_non_blank() {
     );
 }
 
+// ── Color space ──────────────────────────────────────────────────────────────────────────────
+
+/// One `Color` for every pass: gray `0.5` must come out as the same pixel whether it is drawn as
+/// text, a sprite or a UI rect.
+const GRAY: Color = Color::rgb(0.5, 0.5, 0.5);
+
+/// Pushes the text and the UI rect for [`text_sprite_and_ui_rect_share_one_gray`] every frame.
+struct SameGrayScene;
+impl System for SameGrayScene {
+    fn run(&mut self, world: &mut World, _dt: f32) {
+        if let Some(tq) = world.resource_mut::<TextQueue>() {
+            // U+2588 FULL BLOCK: a glyph whose interior is solid coverage, so its middle pixels
+            // carry the text color itself, not an antialiased edge.
+            tq.push(DrawText::new("\u{2588}", Vec2::new(40.0, 40.0), 96.0, GRAY));
+        }
+        if let Some(uq) = world.resource_mut::<UiQueue>() {
+            uq.push(DrawRect::new(320.0, 60.0, 80.0, 80.0, GRAY));
+        }
+    }
+    fn name(&self) -> &'static str {
+        "SameGrayScene"
+    }
+}
+
+/// `Color` is sRGB-as-authored on every pass (v0.166.0). Before that, text (glyphon,
+/// `ColorMode::Accurate`) read gray `0.5` as sRGB and showed 128, while the sprite and UI shaders
+/// read the same number as linear and showed **188** on the sRGB surface.
+///
+/// Unlike the rest of this file the check is absolute, because the expected value is the point:
+/// `0.5` must read back as `#808080`. 128 survives every backend's sRGB store exactly (it is a
+/// fixed point of the 8-bit encode→decode→encode round trip), so ±2 is pure rounding slack, while
+/// the bug it guards against is 60 levels away.
+#[test]
+fn text_sprite_and_ui_rect_share_one_gray() {
+    let mut app = App::new();
+    let (w, h) = (480u32, 200u32);
+    app.world.insert_resource(WindowConfig {
+        title: "render-test: one gray".into(),
+        width: w,
+        height: h,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+    });
+    app.world.insert_resource(FontData(
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/fonts/DejaVuSans.ttf"
+        ))
+        .to_vec(),
+    ));
+    app.add_system(SameGrayScene);
+    // Sprite centred at (220, 100), 80 px square.
+    spawn_quad(
+        &mut app,
+        Vec2::new(220.0, 100.0),
+        Vec2::splat(80.0),
+        Sprite::colored(GRAY.r, GRAY.g, GRAY.b),
+    );
+
+    let Some((rw, rh, px)) = render_or_skip(&mut app, 4) else {
+        return;
+    };
+    assert_eq!((rw, rh), (w, h), "read-back size mismatch");
+
+    // The brightest pixel of the text region is the solid interior of the block glyph; using the
+    // max (not a fixed point) keeps the check independent of exactly where the font puts the box.
+    let mut text_px = [0u8; 3];
+    for y in 30..170 {
+        for x in 30..160 {
+            let p = px_rgb(&px, rw, x, y);
+            if p[0] > text_px[0] {
+                text_px = p;
+            }
+        }
+    }
+    let sprite_px = region_mean(&px, rw, 205, 85, 235, 115);
+    let rect_px = region_mean(&px, rw, 345, 85, 375, 115);
+    println!("{MARKER} one-gray text={text_px:?} sprite={sprite_px:?} ui_rect={rect_px:?}");
+
+    let near = |v: f32| (v - 128.0).abs() <= 2.0;
+    assert!(
+        text_px.iter().all(|&c| near(c as f32)),
+        "gray 0.5 text should read 128: {text_px:?}"
+    );
+    assert!(
+        sprite_px.iter().all(|&c| near(c)),
+        "gray 0.5 sprite should read 128 like the text, not 188 (Color treated as linear): \
+         {sprite_px:?}"
+    );
+    assert!(
+        rect_px.iter().all(|&c| near(c)),
+        "gray 0.5 UI rect should read 128 like the text: {rect_px:?}"
+    );
+}
+
 /// Number of pixels within `(x0,y0)..(x1,y1)` farther than `thresh` (per channel, max) from `bg`.
 #[allow(clippy::too_many_arguments)]
 fn region_count_far(
