@@ -615,7 +615,7 @@ impl System for RulesSystem {
         }
         if hurt {
             if world.get::<HitFlash>(player).is_none() {
-                world.add_component(player, HitFlash::new(Color::rgb(1.0, 0.35, 0.35), 0.3));
+                world.add_component(player, HitFlash::new(Color::rgb(1.0, 0.626, 0.626), 0.3));
             }
             if let Some(s) = world.resource_mut::<Session>() {
                 s.deaths += 1;
@@ -892,7 +892,7 @@ fn build_app() -> App {
         title: "skeleton-engine — platformer_game".to_string(),
         width: WINDOW_W,
         height: WINDOW_H,
-        clear_color: [0.06, 0.09, 0.15, 1.0],
+        clear_color: [0.272, 0.332, 0.424, 1.0],
     });
     app.register_event::<ZoneEvent>();
 
@@ -940,7 +940,7 @@ fn build_app() -> App {
             },
         );
         app.world
-            .add_component(plank, Sprite::colored(0.72, 0.51, 0.28));
+            .add_component(plank, Sprite::colored(0.865, 0.742, 0.566));
     }
 
     // ── Moving platform on a prismatic rail ────────────────────────────────────────────────────
@@ -972,7 +972,7 @@ fn build_app() -> App {
             },
         );
         app.world
-            .add_component(entity, Sprite::colored(0.55, 0.62, 0.78));
+            .add_component(entity, Sprite::colored(0.767, 0.809, 0.896));
         app.world.add_component(
             entity,
             PhysicsBody {
@@ -1045,7 +1045,7 @@ fn build_app() -> App {
     );
     app.world.add_component(
         walker,
-        AtlasSprite::new(walker_atlas, 0).with_color(Color::rgb(1.0, 0.55, 0.45)),
+        AtlasSprite::new(walker_atlas, 0).with_color(Color::rgb(1.0, 0.767, 0.701)),
     );
     app.world.add_component(walker, SpriteFlip::default());
     app.world.add_component(walker, player_clips());
@@ -1076,11 +1076,11 @@ fn build_app() -> App {
         e
     };
     let (sr, sc) = find_cell('S').expect("level has no switch marker");
-    let switch_zone = zone(&mut app, sr, sc, [0.95, 0.82, 0.25]);
+    let switch_zone = zone(&mut app, sr, sc, [0.978, 0.916, 0.537]);
     let (cr, cc) = find_cell('C').expect("level has no checkpoint marker");
-    let checkpoint_zone = zone(&mut app, cr, cc, [0.35, 0.85, 0.95]);
+    let checkpoint_zone = zone(&mut app, cr, cc, [0.626, 0.931, 0.978]);
     let (gr, gc) = find_cell('G').expect("level has no goal marker");
-    let goal_zone = zone(&mut app, gr, gc, [0.4, 0.95, 0.55]);
+    let goal_zone = zone(&mut app, gr, gc, [0.665, 0.978, 0.767]);
 
     let mut hazard_zones = Vec::new();
     for (row, c0, c1) in find_runs('^') {
@@ -1095,7 +1095,8 @@ fn build_app() -> App {
                 ..Default::default()
             },
         );
-        app.world.add_component(e, Sprite::colored(0.75, 0.22, 0.3));
+        app.world
+            .add_component(e, Sprite::colored(0.881, 0.506, 0.584));
         app.world
             .add_component(e, TriggerZone::rect(half).with_mask(LAYER_PLAYER));
         hazard_zones.push(e);
@@ -1132,8 +1133,10 @@ fn build_app() -> App {
                     ..Default::default()
                 },
             );
-            app.world
-                .add_component(e, Sprite::colored(tint * 0.7, tint, tint * 1.4));
+            // Tuned as linear values before v0.166.0 made `Color` sRGB; `Color::linear` keeps the
+            // same look (and the same per-layer ramp) without hand-converting a formula.
+            let c = Color::linear(tint * 0.7, tint, tint * 1.4, 1.0);
+            app.world.add_component(e, Sprite::colored(c.r, c.g, c.b));
             app.world
                 .add_component(e, ParallaxLayer::horizontal(factor));
         }

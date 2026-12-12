@@ -568,7 +568,7 @@ impl System for HudSystem {
                             // draws a box from the cell to the near corner of the world instead,
                             // which is a rectangle, just not the one you meant.
                             let at = cell_to_world(IVec2::new(x, y)) - Vec2::splat(TILE * 0.5);
-                            dd.rect_filled_z(at, at + Vec2::splat(TILE), [90, 200, 255, 70], 0.8);
+                            dd.rect_filled_z(at, at + Vec2::splat(TILE), [160, 229, 255, 70], 0.8);
                         }
                     }
                 }
@@ -624,7 +624,7 @@ fn build_app() -> App {
         title: "skeleton-engine — puzzle_grid_game".to_string(),
         width: WINDOW_W,
         height: WINDOW_H,
-        clear_color: [0.05, 0.06, 0.09, 1.0],
+        clear_color: [0.248, 0.272, 0.332, 1.0],
     });
     app.load_atlas(TILES_PATH, 8, 4);
 
@@ -660,9 +660,9 @@ fn build_app() -> App {
             .add_component(e, Sprite::colored(color.0, color.1, color.2));
         e
     };
-    let player_entity = marker(&mut app, (0.55, 0.85, 1.0), 0.5);
-    let exit_entity = marker(&mut app, (0.45, 0.95, 0.55), 0.5);
-    let cursor_entity = marker(&mut app, (1.0, 0.85, 0.35), 0.4);
+    let player_entity = marker(&mut app, (0.767, 0.931, 1.0), 0.5);
+    let exit_entity = marker(&mut app, (0.701, 0.978, 0.767), 0.5);
+    let cursor_entity = marker(&mut app, (1.0, 0.931, 0.626), 0.4);
 
     let seed = seed_from_env();
     let progress = engine::save::load_or_default::<Progress>(&save_file()).unwrap_or_default();
