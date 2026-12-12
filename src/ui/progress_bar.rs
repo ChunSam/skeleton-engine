@@ -46,8 +46,8 @@ impl Default for ProgressBar {
     fn default() -> Self {
         Self {
             value: 0.0,
-            bg_color: Color::rgba(0.16, 0.16, 0.20, 1.0),
-            fill_color: Color::rgba(0.28, 0.62, 0.88, 1.0),
+            bg_color: Color::rgba(0.437, 0.437, 0.485, 1.0),
+            fill_color: Color::rgba(0.566, 0.809, 0.945, 1.0),
             corner_radius: 0.0,
             border: 0.0,
             border_color: Color::rgba(0.0, 0.0, 0.0, 0.6),

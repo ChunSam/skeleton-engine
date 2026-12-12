@@ -106,8 +106,8 @@ impl TextInput {
             cursor_blink: 0.0,
             cursor_visible: true,
             preedit: String::new(),
-            color_normal: Color::rgba(0.15, 0.15, 0.20, 1.0),
-            color_focused: Color::rgba(0.20, 0.25, 0.35, 1.0),
+            color_normal: Color::rgba(0.424, 0.424, 0.485, 1.0),
+            color_focused: Color::rgba(0.485, 0.537, 0.626, 1.0),
             text_color: Color::rgba_u8(220, 220, 220, 255),
             font_size: 16.0,
         }

@@ -124,7 +124,7 @@ impl Panel {
             gap: 8.0,
             direction,
             padding: 8.0,
-            background_color: Color::rgba(0.12, 0.12, 0.18, 0.9),
+            background_color: Color::rgba(0.381, 0.381, 0.461, 0.9),
             blocks_pointer: true,
         }
     }

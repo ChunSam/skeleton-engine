@@ -750,7 +750,7 @@ mod tests {
     #[test]
     fn default_focus_ring_matches_historical_appearance() {
         let style = FocusRingStyle::default();
-        assert_eq!(style.color, Color::rgba(1.0, 0.85, 0.3, 1.0));
+        assert_eq!(style.color, Color::rgba(1.0, 0.931, 0.584, 1.0));
         assert_eq!(style.thickness, 3.0);
         assert!(style.is_visible());
     }

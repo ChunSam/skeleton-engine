@@ -39,8 +39,8 @@ impl App {
         let Some(dbg) = self.world.resource_mut::<crate::resources::DebugDraw>() else {
             return;
         };
-        let bound_color = crate::color::Color::rgba(0.3, 0.8, 1.0, 0.45);
-        let col_color = crate::color::Color::rgba(0.3, 1.0, 0.4, 0.7);
+        let bound_color = crate::color::Color::rgba(0.584, 0.906, 1.0, 0.45);
+        let col_color = crate::color::Color::rgba(0.584, 1.0, 0.665, 0.7);
         for (pos, scale) in bounds {
             let half = scale * 0.5;
             dbg.rect(pos - half, pos + half, bound_color);
@@ -93,8 +93,8 @@ impl App {
         let Some(dbg) = self.world.resource_mut::<crate::resources::DebugDraw>() else {
             return;
         };
-        let blocked_color = crate::color::Color::rgba(1.0, 0.3, 0.3, 0.35);
-        let walkable_color = crate::color::Color::rgba(0.3, 1.0, 0.5, 0.25);
+        let blocked_color = crate::color::Color::rgba(1.0, 0.584, 0.584, 0.35);
+        let walkable_color = crate::color::Color::rgba(0.584, 1.0, 0.735, 0.25);
         for snap in snapshots {
             // A tile-less Tilemap carries the placement math: `cell_center_world` and
             // `cell_render_size` read only `tile_size`, `origin` and `projection`.

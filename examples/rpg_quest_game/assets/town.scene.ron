@@ -13,7 +13,7 @@ SceneDef(
             )),
             sprite: Some(Sprite(
                 texture: None,
-                color: (r: 0.16, g: 0.20, b: 0.17, a: 1.0),
+                color: (r: 0.437, g: 0.485, b: 0.449, a: 1.0),
             )),
         ),
         EntityDef(
@@ -26,7 +26,7 @@ SceneDef(
             )),
             sprite: Some(Sprite(
                 texture: None,
-                color: (r: 0.42, g: 0.30, b: 0.20, a: 1.0),
+                color: (r: 0.680, g: 0.584, b: 0.485, a: 1.0),
             )),
         ),
         EntityDef(
@@ -39,7 +39,7 @@ SceneDef(
             )),
             sprite: Some(Sprite(
                 texture: None,
-                color: (r: 0.10, g: 0.09, b: 0.12, a: 1.0),
+                color: (r: 0.349, g: 0.332, b: 0.381, a: 1.0),
             )),
         ),
     ],

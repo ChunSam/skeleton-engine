@@ -205,8 +205,8 @@ fn spawn_enemy(world: &mut World, pos: Vec2, kind: EnemyKind, target: Vec2, spee
         },
     );
     let tint = match kind {
-        EnemyKind::Chaser => Color::rgb(0.92, 0.34, 0.38),
-        EnemyKind::Drifter => Color::rgb(0.85, 0.55, 0.95),
+        EnemyKind::Chaser => Color::rgb(0.964, 0.618, 0.650),
+        EnemyKind::Drifter => Color::rgb(0.931, 0.767, 0.978),
     };
     world.add_component(e, Sprite::colored(tint.r, tint.g, tint.b));
     world.add_component(e, Enemy { hp: ENEMY_HP, kind });
@@ -417,8 +417,8 @@ fn spawn_thruster(world: &mut World, pos: Vec2) -> Entity {
         emitter.velocity = Vec2::new(0.0, 40.0);
         emitter.velocity_spread = Vec2::splat(50.0);
         emitter.size = 5.0;
-        emitter.color_start = Color::rgba(0.55, 0.85, 1.0, 0.9);
-        emitter.color_end = Color::rgba(0.2, 0.35, 0.8, 0.0);
+        emitter.color_start = Color::rgba(0.767, 0.931, 1.0, 0.9);
+        emitter.color_end = Color::rgba(0.485, 0.626, 0.906, 0.0);
         world.add_component(e, emitter);
     }
     e
@@ -556,7 +556,7 @@ fn fire_bullet(world: &mut World, from: Vec2, dir: Vec2) {
                 ..Default::default()
             },
         );
-        world.add_component(e, Sprite::colored(1.0, 0.95, 0.6));
+        world.add_component(e, Sprite::colored(1.0, 0.978, 0.798));
         world.add_component(
             e,
             Bullet {
@@ -909,7 +909,7 @@ impl System for HudSystem {
                 dd.rect(
                     Vec2::new(ARENA_MARGIN, ARENA_MARGIN),
                     ARENA - Vec2::splat(ARENA_MARGIN * 2.0),
-                    [90, 200, 255, 140],
+                    [160, 229, 255, 140],
                 );
             }
         }
@@ -962,7 +962,7 @@ fn build_app() -> App {
         title: "skeleton-engine — survivor_game".to_string(),
         width: WINDOW_W,
         height: WINDOW_H,
-        clear_color: [0.04, 0.05, 0.08, 1.0],
+        clear_color: [0.221, 0.248, 0.313, 1.0],
     });
 
     // Dark ambient so the per-enemy lights actually read; the cap stays at its default so the game
@@ -1003,7 +1003,7 @@ fn build_app() -> App {
         },
     );
     app.world
-        .add_component(player, Sprite::colored(0.55, 0.85, 1.0));
+        .add_component(player, Sprite::colored(0.767, 0.931, 1.0));
     app.world.add_component(player, Player);
     app.world.add_component(player, YSort::default());
     app.world.add_component(
@@ -1016,7 +1016,7 @@ fn build_app() -> App {
     app.world.add_component(
         player,
         PointLight {
-            color: Color::rgb(0.7, 0.9, 1.0),
+            color: Color::rgb(0.854, 0.955, 1.0),
             radius: 240.0,
             intensity: 1.4,
             light_height: 0.5,
@@ -1082,7 +1082,7 @@ fn build_app() -> App {
         },
     );
     app.world
-        .add_component(minimap_back, Sprite::colored(0.13, 0.15, 0.22));
+        .add_component(minimap_back, Sprite::colored(0.396, 0.424, 0.506));
     app.world
         .add_component(minimap_back, engine::RenderLayer(1));
     app.world.add_component(minimap_back, MinimapView);

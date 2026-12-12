@@ -179,9 +179,9 @@ fn spawn_background(world: &mut World) {
     for gy in 0..rows {
         for gx in 0..cols {
             let shade = if (gx + gy) % 2 == 0 {
-                [0.10, 0.11, 0.15]
+                [0.349, 0.366, 0.424]
             } else {
-                [0.08, 0.09, 0.12]
+                [0.313, 0.332, 0.381]
             };
             let pos = Vec2::new(gx as f32 * TILE + TILE * 0.5, gy as f32 * TILE + TILE * 0.5);
             spawn_square(world, pos, Vec2::splat(TILE), -2.0, shade);
@@ -200,19 +200,23 @@ fn build_world(world: &mut World) -> Entity {
         start_pos(),
         Vec2::splat(PLAYER_RADIUS * 2.0),
         1.0,
-        [0.35, 0.85, 1.0],
+        [0.626, 0.931, 1.0],
     )
 }
 
 /// Cool cyan for salvage (collect me), warm amber for hazards (do not touch me), violet for other
 /// pilots. Colour by kind, varied slightly by id so a cluster is readable as several objects.
+///
+/// The table is in linear values (how it was tuned before v0.166.0 made `Color` sRGB-as-authored);
+/// it is encoded on the way out so the jitter keeps stepping evenly and the look is unchanged.
 fn entity_color(kind: Kind, id: u32) -> [f32; 3] {
     let jitter = (id % 5) as f32 * 0.04;
-    match kind {
+    let linear = match kind {
         Kind::Pickup => [0.20 + jitter, 0.80, 0.70 + jitter],
         Kind::Hazard => [0.95, 0.55 - jitter, 0.20 + jitter],
         Kind::Player => [0.72 + jitter, 0.45, 0.95],
-    }
+    };
+    linear.map(engine::linear_to_srgb)
 }
 
 fn kind_radius(kind: Kind) -> f32 {
@@ -584,17 +588,21 @@ impl NetplayClient {
 
         if let Some(dd) = world.resource_mut::<DebugDraw>() {
             // The area of interest, as a ring you can grow and shrink.
-            dd.circle(ship, self.aoi_radius, [90, 200, 255, 90]);
+            dd.circle(ship, self.aoi_radius, [160, 229, 255, 90]);
             // The world edge, so "the world is bigger than the window" is visible.
-            dd.rect(Vec2::ZERO, Vec2::new(WORLD_W, WORLD_H), [70, 90, 130, 120]);
+            dd.rect(
+                Vec2::ZERO,
+                Vec2::new(WORLD_W, WORLD_H),
+                [143, 160, 189, 120],
+            );
             if self.have_authority {
                 // Where the server thinks you are. Normally invisible under the ship; it separates
                 // visibly under load, which is prediction doing its job.
-                dd.circle(self.server_pos, PLAYER_RADIUS + 4.0, [255, 230, 120, 130]);
+                dd.circle(self.server_pos, PLAYER_RADIUS + 4.0, [255, 244, 182, 130]);
             }
             if self.hit_flash > 0.0 {
                 let a = (self.hit_flash / 0.35 * 200.0) as u8;
-                dd.circle(ship, PLAYER_RADIUS * 2.2, [255, 90, 70, a]);
+                dd.circle(ship, PLAYER_RADIUS * 2.2, [255, 160, 143, a]);
             }
         }
 

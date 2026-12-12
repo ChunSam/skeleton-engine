@@ -349,8 +349,16 @@ impl Scene for TownScene {
             world.insert_resource(SceneVisits::default());
         }
 
-        let player = spawn_actor(world, Vec2::new(160.0, 380.0), Color::rgb(0.45, 0.75, 1.0));
-        let merchant = spawn_actor(world, Vec2::new(560.0, 300.0), Color::rgb(0.95, 0.8, 0.35));
+        let player = spawn_actor(
+            world,
+            Vec2::new(160.0, 380.0),
+            Color::rgb(0.701, 0.881, 1.0),
+        );
+        let merchant = spawn_actor(
+            world,
+            Vec2::new(560.0, 300.0),
+            Color::rgb(0.978, 0.906, 0.626),
+        );
         let dialogue = world.spawn();
         world.add_component(dialogue, merchant_dialogue(world));
         // A 9-patch frame around the dialogue box: the one place a `NineSlice` earns its keep,
@@ -364,7 +372,7 @@ impl Scene for TownScene {
                 ..Default::default()
             },
         );
-        world.add_component(dialogue, Sprite::colored(0.10, 0.11, 0.18));
+        world.add_component(dialogue, Sprite::colored(0.349, 0.366, 0.461));
         world.add_component(dialogue, NineSlice::uniform(10.0, 0.25));
 
         // Town props come from a prefab `SceneDef` on disk, so the layout is data rather than code.
@@ -421,7 +429,7 @@ impl Scene for MineScene {
                 ..Default::default()
             },
         );
-        world.add_component(floor, Sprite::colored(0.13, 0.12, 0.15));
+        world.add_component(floor, Sprite::colored(0.396, 0.381, 0.424));
         for &(x, y) in MINE_PILLARS {
             let rock = world.spawn();
             world.add_component(
@@ -433,7 +441,7 @@ impl Scene for MineScene {
                     ..Default::default()
                 },
             );
-            world.add_component(rock, Sprite::colored(0.28, 0.26, 0.30));
+            world.add_component(rock, Sprite::colored(0.566, 0.547, 0.584));
         }
         let ore = world.spawn();
         world.add_component(
@@ -445,17 +453,17 @@ impl Scene for MineScene {
                 ..Default::default()
             },
         );
-        world.add_component(ore, Sprite::colored(0.95, 0.85, 0.35));
+        world.add_component(ore, Sprite::colored(0.978, 0.931, 0.626));
 
         let player = spawn_actor(
             world,
             mine_world_pos(IVec2::new(1, 1)),
-            Color::rgb(0.45, 0.75, 1.0),
+            Color::rgb(0.701, 0.881, 1.0),
         );
         let guard = spawn_actor(
             world,
             mine_world_pos(GUARD_HOME),
-            Color::rgb(0.95, 0.4, 0.4),
+            Color::rgb(0.978, 0.665, 0.665),
         );
         world.add_component(guard, GuardBrain::new());
         world.add_component(
@@ -1261,7 +1269,7 @@ fn build_app() -> App {
         title: "skeleton-engine — rpg_quest_game".to_string(),
         width: WINDOW_W,
         height: WINDOW_H,
-        clear_color: [0.07, 0.08, 0.13, 1.0],
+        clear_color: [0.293, 0.313, 0.396, 1.0],
     });
     app.register_event::<UiEvent>();
     app.register_event::<engine::DialogueEvent>();

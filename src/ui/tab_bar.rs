@@ -59,9 +59,9 @@ impl Default for TabBar {
         Self {
             tabs: Vec::new(),
             selected: 0,
-            bg_color: Color::rgba(0.16, 0.16, 0.20, 1.0),
-            active_color: Color::rgba(0.28, 0.56, 0.90, 1.0),
-            hover_color: Color::rgba(0.24, 0.24, 0.30, 1.0),
+            bg_color: Color::rgba(0.437, 0.437, 0.485, 1.0),
+            active_color: Color::rgba(0.566, 0.774, 0.955, 1.0),
+            hover_color: Color::rgba(0.527, 0.527, 0.584, 1.0),
             text_color: Color::rgba_u8(170, 172, 184, 255),
             active_text_color: Color::rgba_u8(240, 242, 248, 255),
             font_size: 16.0,

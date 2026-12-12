@@ -19,13 +19,13 @@ use crate::color::Color;
 
 /// Selection-highlight fill (cyan) drawn over the selected entity. Cross-platform: the
 /// screen-space UI-node gizmo that uses it compiles on wasm (`allow(dead_code)`).
-pub(in crate::app::editor) const GIZMO_SELECT_COLOR: Color = Color::rgba(0.2, 0.85, 1.0, 0.65);
+pub(in crate::app::editor) const GIZMO_SELECT_COLOR: Color = Color::rgba(0.485, 0.931, 1.0, 0.65);
 /// Resize-handle fill (white).
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::app::editor) const GIZMO_HANDLE_COLOR: Color = Color::rgba(1.0, 1.0, 1.0, 0.9);
 /// Rotation-handle fill (green).
 #[cfg(not(target_arch = "wasm32"))]
-pub(in crate::app::editor) const GIZMO_ROTATE_COLOR: Color = Color::rgba(0.3, 1.0, 0.4, 0.95);
+pub(in crate::app::editor) const GIZMO_ROTATE_COLOR: Color = Color::rgba(0.584, 1.0, 0.665, 0.95);
 /// Z-bias added to the entity's z so the selection highlight draws above it. Cross-platform
 /// (paired with [`GIZMO_SELECT_COLOR`] in the wasm-compiled selection-highlight path).
 pub(in crate::app::editor) const GIZMO_SELECT_Z_BIAS: f32 = 999.0;

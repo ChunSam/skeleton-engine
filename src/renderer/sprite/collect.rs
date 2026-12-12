@@ -95,12 +95,12 @@ impl SpriteRenderer {
                 match blend {
                     Some(b) if b.weight > 0.0 => InstanceRaw::blended(
                         model,
-                        sprite.color.to_array(),
+                        sprite.color.to_linear_array(),
                         uv,
                         b.to.flipped(flip.x, flip.y),
                         b.weight,
                     ),
-                    _ => InstanceRaw::single(model, sprite.color.to_array(), uv),
+                    _ => InstanceRaw::single(model, sprite.color.to_linear_array(), uv),
                 }
             };
             let layer = world
@@ -133,7 +133,7 @@ impl SpriteRenderer {
                         continue;
                     };
                 let rot = glam::Vec2::from_angle(rotation);
-                let color = sprite.color.to_array();
+                let color = sprite.color.to_linear_array();
                 // ── LOD is a decision about the SPRITE, not about its nine pieces ──────
                 // `CullConfig::min_pixel_size` is documented as "sprites whose screen-space size
                 // (min(w, h) in pixels) is below this value are skipped", and a nine-slice panel
@@ -254,7 +254,7 @@ impl SpriteRenderer {
                                 tex_key,
                                 InstanceRaw::single(
                                     gt.to_matrix().to_cols_array_2d(),
-                                    color.to_array(),
+                                    color.to_linear_array(),
                                     uv,
                                 ),
                                 is_visible,
@@ -273,7 +273,7 @@ impl SpriteRenderer {
                                 tex_key,
                                 InstanceRaw::single(
                                     tr.to_matrix().to_cols_array_2d(),
-                                    color.to_array(),
+                                    color.to_linear_array(),
                                     uv,
                                 ),
                                 is_visible,
