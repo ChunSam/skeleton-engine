@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use glam::Vec2;
 
-use super::grid::{Collider, CollisionLayer, SpatialGrid};
+use super::grid::{Collider, CollisionLayer, GridEntry, SpatialGrid};
 use crate::ecs::Entity;
 
 impl SpatialGrid {
@@ -10,30 +12,14 @@ impl SpatialGrid {
     /// - Circle collider: passes when center distance ≤ radius + collider.radius
     /// - Aabb collider: passes when the query circle intersects the AABB
     pub fn query_radius(&self, center: Vec2, radius: f32, mask: CollisionLayer) -> Vec<Entity> {
-        // Narrow candidate cell range using the AABB that wraps the query circle
-        let search_min = Vec2::new(center.x - radius, center.y - radius);
-        let search_max = Vec2::new(center.x + radius, center.y + radius);
-
-        let candidates = self.candidates_in_aabb(search_min, search_max);
         let mut result = Vec::new();
-
-        for entity in candidates {
-            let entry = match self.entries.get(&entity) {
-                Some(e) => e,
-                None => continue,
-            };
-
-            // Check layer mask
-            if !mask.matches(entry.layer) {
-                continue;
-            }
-
-            // Exact distance / intersection test
-            if circle_hits_collider(center, radius, entry.center, entry.collider) {
-                result.push(entity);
-            }
-        }
-
+        self.query_radius_into(
+            center,
+            radius,
+            mask,
+            &mut QueryScratch::default(),
+            &mut result,
+        );
         result
     }
 
@@ -41,26 +27,70 @@ impl SpatialGrid {
     ///
     /// - Excludes entities where `mask` AND entity layer equals 0.
     pub fn query_aabb(&self, min: Vec2, max: Vec2, mask: CollisionLayer) -> Vec<Entity> {
-        let candidates = self.candidates_in_aabb(min, max);
         let mut result = Vec::new();
-
-        for entity in candidates {
-            let entry = match self.entries.get(&entity) {
-                Some(e) => e,
-                None => continue,
-            };
-
-            if !mask.matches(entry.layer) {
-                continue;
-            }
-
-            if aabb_hits_collider(min, max, entry.center, entry.collider) {
-                result.push(entity);
-            }
-        }
-
+        self.query_aabb_into(min, max, mask, &mut QueryScratch::default(), &mut result);
         result
     }
+
+    /// [`query_radius`](Self::query_radius), **appending** the hits to `out`.
+    pub(crate) fn query_radius_into(
+        &self,
+        center: Vec2,
+        radius: f32,
+        mask: CollisionLayer,
+        scratch: &mut QueryScratch,
+        out: &mut Vec<Entity>,
+    ) {
+        // Narrow candidate cell range using the AABB that wraps the query circle
+        let reach = Vec2::splat(radius);
+        self.query_into(
+            center - reach,
+            center + reach,
+            mask,
+            scratch,
+            out,
+            |entry| circle_hits_collider(center, radius, entry.center, entry.collider),
+        );
+    }
+
+    /// [`query_aabb`](Self::query_aabb), **appending** the hits to `out`.
+    pub(crate) fn query_aabb_into(
+        &self,
+        min: Vec2,
+        max: Vec2,
+        mask: CollisionLayer,
+        scratch: &mut QueryScratch,
+        out: &mut Vec<Entity>,
+    ) {
+        self.query_into(min, max, mask, scratch, out, |entry| {
+            aabb_hits_collider(min, max, entry.center, entry.collider)
+        });
+    }
+
+    fn query_into(
+        &self,
+        min: Vec2,
+        max: Vec2,
+        mask: CollisionLayer,
+        scratch: &mut QueryScratch,
+        out: &mut Vec<Entity>,
+        hits: impl Fn(&GridEntry) -> bool,
+    ) {
+        let QueryScratch { candidates, seen } = scratch;
+        self.candidates_into(min, max, seen, candidates);
+        out.extend(candidates.iter().copied().filter(|entity| {
+            self.entries
+                .get(entity)
+                .is_some_and(|entry| mask.matches(entry.layer) && hits(entry))
+        }));
+    }
+}
+
+/// Working buffers for the `query_*_into` methods, kept by a caller that queries every frame.
+#[derive(Default)]
+pub(crate) struct QueryScratch {
+    candidates: Vec<Entity>,
+    seen: HashSet<Entity>,
 }
 
 // ─── Internal intersection helpers ──────────────────────────────────────────────────────

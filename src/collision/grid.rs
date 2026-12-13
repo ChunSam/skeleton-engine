@@ -1,5 +1,5 @@
 use glam::Vec2;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::components::Transform;
 use crate::ecs::{Entity, System, World};
@@ -246,70 +246,46 @@ impl SpatialGrid {
         }
     }
 
-    /// Collects unique candidate entities from all cells that overlap the given AABB.
-    pub(crate) fn candidates_in_aabb(&self, min: Vec2, max: Vec2) -> Vec<Entity> {
+    /// Collects unique candidates from the cells overlapping the AABB into caller-owned buffers:
+    /// `out` is replaced, `seen` is working space. A caller that keeps both allocates nothing once warm.
+    pub(super) fn candidates_into(
+        &self,
+        min: Vec2,
+        max: Vec2,
+        seen: &mut HashSet<Entity>,
+        out: &mut Vec<Entity>,
+    ) {
+        out.clear();
         let ((col_min, row_min, col_max, row_max), cells) =
             cell_span(min, max, usable_cell(self.cell));
         // An inverted query covers no cell; never enter a loop over its (possibly huge) range.
-        let mut result = if cells == 0 {
-            Vec::new()
-        } else {
-            self.candidates_in_cells(col_min, row_min, col_max, row_max, cells)
-        };
-        // Oversized entries are in no bucket, so they cannot duplicate a bucketed candidate.
-        result.extend_from_slice(&self.oversized);
-        result
-    }
-
-    fn candidates_in_cells(
-        &self,
-        col_min: i32,
-        row_min: i32,
-        col_max: i32,
-        row_max: i32,
-        cells: i64,
-    ) -> Vec<Entity> {
-        // Single-cell fast path: an entity appears at most once in any one bucket, so no
-        // cross-cell deduplication is needed — skip the per-query `HashSet` allocation. This is
-        // the common case for small colliders whose AABB fits inside one grid cell.
-        if col_min == col_max && row_min == row_max {
-            return self
-                .buckets
-                .get(&(col_min, row_min))
-                .cloned()
-                .unwrap_or_default();
-        }
-
-        let mut seen = std::collections::HashSet::new();
-        let mut result = Vec::new();
-
-        // A query wider than the occupied cell count (radius 1e30 spans ~2^64 cells) walks the
-        // buckets instead of the range — bounded by what exists rather than by the query.
-        if cells > self.buckets.len() as i64 {
+        if cells == 0 {
+        } else if col_min == col_max && row_min == row_max {
+            // An entity appears at most once in any one bucket, so nothing to deduplicate.
+            if let Some(bucket) = self.buckets.get(&(col_min, row_min)) {
+                out.extend_from_slice(bucket);
+            }
+        } else if cells > self.buckets.len() as i64 {
+            // A query wider than the occupied cell count (radius 1e30 spans ~2^64 cells) walks
+            // the buckets instead of the range — bounded by what exists, not by the query.
+            seen.clear();
             for (&(col, row), bucket) in &self.buckets {
                 if (col_min..=col_max).contains(&col) && (row_min..=row_max).contains(&row) {
-                    for &entity in bucket {
-                        if seen.insert(entity) {
-                            result.push(entity);
-                        }
-                    }
+                    out.extend(bucket.iter().copied().filter(|&e| seen.insert(e)));
                 }
             }
-            return result;
-        }
-
-        for col in col_min..=col_max {
-            for row in row_min..=row_max {
-                if let Some(bucket) = self.buckets.get(&(col, row)) {
-                    for &entity in bucket {
-                        if seen.insert(entity) {
-                            result.push(entity);
-                        }
+        } else {
+            seen.clear();
+            for col in col_min..=col_max {
+                for row in row_min..=row_max {
+                    if let Some(bucket) = self.buckets.get(&(col, row)) {
+                        out.extend(bucket.iter().copied().filter(|&e| seen.insert(e)));
                     }
                 }
             }
         }
-        result
+        // Oversized entries are in no bucket, so they cannot duplicate a bucketed candidate.
+        out.extend_from_slice(&self.oversized);
     }
 }
 
@@ -506,7 +482,7 @@ mod tests {
         );
     }
 
-    /// Regression for `candidates_in_aabb`: a collider larger than a cell is registered in
+    /// Regression for `candidates_into`: a collider larger than a cell is registered in
     /// several buckets, so a multi-cell query must dedup it to a single result, while a
     /// single-cell query (the fast path that skips the dedup `HashSet`) still finds it.
     #[test]

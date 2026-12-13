@@ -271,6 +271,25 @@ impl PhysicsWorld {
 
     /// Removes all colliders attached to a body, then deletes the rigid body.
     pub fn remove_body(&mut self, body: &PhysicsBody) {
+        self.remove_body_deferred(body);
+        // Refresh the query pipeline immediately so a same-frame `cast_ray*` issued after
+        // this removal does not hit the just-removed collider (the pipeline is otherwise
+        // only rebuilt inside `step()`).
+        self.refresh_queries();
+    }
+
+    /// Rebuilds the query pipeline over every collider — a batch calls this once, at its end.
+    pub(super) fn refresh_queries(&mut self) {
+        #[cfg(test)]
+        {
+            self.query_refreshes += 1;
+        }
+        self.query_pipeline.update(&self.collider_set);
+    }
+
+    /// [`remove_body`](Self::remove_body) without the refresh: the caller owes a
+    /// [`refresh_queries`](Self::refresh_queries).
+    pub(super) fn remove_body_deferred(&mut self, body: &PhysicsBody) {
         // Clean up this body's colliders from the one_way set before removal.
         // Rapier reuses collider handles, so without this cleanup a new collider
         // receiving the same handle would inherit the stale one-way flag and
@@ -294,9 +313,5 @@ impl PhysicsWorld {
             &mut self.multibody_joint_set,
             true,
         );
-        // Refresh the query pipeline immediately so a same-frame `cast_ray*` issued after
-        // this removal does not hit the just-removed collider (the pipeline is otherwise
-        // only rebuilt inside `step()`). Cheap at this engine's scale (few removals/frame).
-        self.query_pipeline.update(&self.collider_set);
     }
 }

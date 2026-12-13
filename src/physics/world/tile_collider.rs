@@ -158,15 +158,20 @@ impl PhysicsWorld {
         let ppu = pixels_per_unit.max(f32::MIN_POSITIVE);
         let half = (tilemap.tile_size * 0.5) / ppu;
 
+        // Removals are deferred and the query pipeline rebuilt once for the whole batch: a
+        // rebuild walks every collider, so one per erased cell costs cells × colliders.
+        let mut removed = false;
+
         // 0. Geometry changed (tilemap moved, tile size or ppu changed): every tracked
         //    collider sits at the old place, so drop them all and let step 3 rebuild.
         let geometry = (tilemap.origin, tilemap.tile_size, ppu);
         if index.geometry != Some(geometry) {
             for (_, (body_handle, collider_handle)) in index.cells.drain() {
-                self.remove_body(&PhysicsBody {
+                self.remove_body_deferred(&PhysicsBody {
                     rigid_body_handle: body_handle,
                     collider_handle,
                 });
+                removed = true;
             }
             index.geometry = Some(geometry);
         }
@@ -194,7 +199,8 @@ impl PhysicsWorld {
                     rigid_body_handle: body_handle,
                     collider_handle,
                 };
-                self.remove_body(&physics_body);
+                self.remove_body_deferred(&physics_body);
+                removed = true;
             }
         }
 
@@ -212,6 +218,10 @@ impl PhysicsWorld {
             let pair = create_tile_collider(self, tilemap, ppu, half, row_idx, col_idx, kind);
             index.cells.insert((row_idx, col_idx), pair);
             created.push(pair.1 .0);
+        }
+        // `admit_new_tiles` refreshes when it added anything.
+        if removed && created.is_empty() {
+            self.refresh_queries();
         }
         self.admit_new_tiles(&created);
     }
@@ -348,12 +358,16 @@ impl TilemapColliders {
     /// hook, so bodies are not cleaned up automatically. After this call the component holds an
     /// empty index; calling [`sync`](Self::sync) again will perform a full rebuild.
     pub fn drain_into_physics(&mut self, physics: &mut PhysicsWorld) {
+        let had_cells = !self.index.cells.is_empty();
         for (_key, (body_handle, collider_handle)) in self.index.cells.drain() {
             let body = PhysicsBody {
                 rigid_body_handle: body_handle,
                 collider_handle,
             };
-            physics.remove_body(&body);
+            physics.remove_body_deferred(&body);
+        }
+        if had_cells {
+            physics.refresh_queries();
         }
     }
 }
@@ -986,5 +1000,26 @@ mod tests {
             assert!(pos.y < -0.37, "one_way={one_way}: sank to {pos}");
             assert!(pos.x > start.x + 1.0, "one_way={one_way}: stuck at {pos}");
         }
+    }
+
+    #[test]
+    fn a_batch_erase_rebuilds_the_query_pipeline_once() {
+        let mut tilemap = solid_3x3();
+        let mut world = make_world();
+        let mut index = TileColliderIndex::new();
+        world.sync_static_from_tilemap(&tilemap, 32.0, solid_kind, &mut index);
+        let down = |world: &PhysicsWorld| {
+            world.cast_ray(Vec2::new(0.5, -5.0), Vec2::new(0.0, 1.0), 20.0, true)
+        };
+        assert!(down(&world).is_some(), "control: the column is solid");
+
+        for row in &mut tilemap.tiles {
+            row[0] = 0;
+        }
+        let before = world.query_refreshes;
+        world.sync_static_from_tilemap(&tilemap, 32.0, solid_kind, &mut index);
+        assert_eq!(index.len(), 6, "control: three cells were erased");
+        assert_eq!(world.query_refreshes - before, 1);
+        assert!(down(&world).is_none(), "the one rebuild saw every removal");
     }
 }

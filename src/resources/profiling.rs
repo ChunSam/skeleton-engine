@@ -106,7 +106,11 @@ impl ProfilerData {
             self.systems.resize(idx + 1, SystemProfile::default());
         }
         let s = &mut self.systems[idx];
-        s.name = name.to_string();
+        // Rewritten only when it changes: this runs for every system on every frame.
+        if s.name != name {
+            s.name.clear();
+            s.name.push_str(name);
+        }
         s.last_us = elapsed_us;
         s.avg_us = s.avg_us * (1.0 - Self::ALPHA) + elapsed_us as f32 * Self::ALPHA;
     }

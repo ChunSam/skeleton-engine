@@ -403,13 +403,23 @@ impl TopoScratch {
         out.clear();
 
         self.entity_set.extend(entities.iter().copied());
+        let mut parents = 0;
         for &e in entities {
             match world.get::<Parent>(e) {
                 Some(p) if self.entity_set.contains(&p.0) => {
-                    self.children_map.entry(p.0).or_default().push(e);
+                    let kids = self.children_map.entry(p.0).or_default();
+                    parents += usize::from(kids.is_empty());
+                    kids.push(e);
                 }
                 _ => self.roots.push(e),
             }
+        }
+
+        // A key still empty belongs to a parent with no children this frame (usually a
+        // despawned one). Kept, spawn/despawn churn grows the map without bound.
+        // A stable hierarchy has none, and skips the walk.
+        if self.children_map.len() != parents {
+            self.children_map.retain(|_, kids| !kids.is_empty());
         }
 
         self.queue.extend(self.roots.iter().copied());
@@ -861,5 +871,24 @@ mod tests {
             "the orphan is expected to jump to its local offset — if this ever stops being true, \
              `despawn_recursive`'s doc needs rewriting, not this test"
         );
+    }
+
+    #[test]
+    fn spawn_despawn_churn_does_not_grow_the_children_map() {
+        let mut world = World::new();
+        let mut system = HierarchySystem::default();
+        for _ in 0..50 {
+            let parent = world.spawn();
+            world.add_component(parent, Transform::default());
+            let child = world.spawn();
+            world.add_component(child, Transform::default());
+            world.add_component(child, Parent(parent));
+            system.run(&mut world, 0.0);
+            // Control: a live parent is tracked.
+            assert_eq!(system.scratch.children_map[&parent], [child]);
+            assert_eq!(system.scratch.children_map.len(), 1);
+            world.despawn(child);
+            world.despawn(parent);
+        }
     }
 }

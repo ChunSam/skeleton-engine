@@ -24,7 +24,7 @@
 
 use glam::Vec2;
 
-use crate::collision::{CollisionLayer, SpatialGrid};
+use crate::collision::{CollisionLayer, QueryScratch, SpatialGrid};
 use crate::components::Transform;
 use crate::ecs::{Entity, Events, System, World};
 
@@ -166,6 +166,13 @@ pub struct TriggerZoneSystem {
     /// [`World::instance_id`] the cache above belongs to. A scene reload builds a new `World`
     /// that reuses entity ids, so a cache from another world is dropped without events.
     world_id: Option<u64>,
+    /// Scratch: every zone's occupants this frame, back to back.
+    found: Vec<Entity>,
+    /// Scratch: `(zone, start, end)` into `found`.
+    spans: Vec<(Entity, usize, usize)>,
+    /// Scratch: this frame's events, drained before `run` returns.
+    pending: Vec<ZoneEvent>,
+    query: QueryScratch,
 }
 
 impl System for TriggerZoneSystem {
@@ -187,8 +194,9 @@ impl System for TriggerZoneSystem {
 
         // Phase 1 (needs &World only): compute each zone's current occupants + the transitions.
         // `grid` and the query iterator are both shared borrows of `world`, so they coexist.
-        let mut updates: Vec<(Entity, Vec<Entity>)> = Vec::new();
-        let mut pending: Vec<ZoneEvent> = Vec::new();
+        self.found.clear();
+        self.spans.clear();
+        self.pending.clear();
         for (zone_e, transform, zone) in world.query2::<Transform, TriggerZone>() {
             // A parented zone's world position is its `GlobalTransform`; `Transform.position`
             // is only the parent-relative offset. Same policy as `SpatialGrid::rebuild`, which
@@ -198,22 +206,37 @@ impl System for TriggerZoneSystem {
                 .get::<crate::hierarchy::GlobalTransform>(zone_e)
                 .map(|gt| gt.position)
                 .unwrap_or(transform.position);
-            let mut current = match zone.shape {
-                TriggerShape::Circle { radius } => grid.query_radius(center, radius, zone.mask),
-                TriggerShape::Rect { half_extents } => {
-                    grid.query_aabb(center - half_extents, center + half_extents, zone.mask)
-                }
-            };
-            current.retain(|&e| e != zone_e); // a zone never reports itself
+            let start = self.found.len();
+            match zone.shape {
+                TriggerShape::Circle { radius } => grid.query_radius_into(
+                    center,
+                    radius,
+                    zone.mask,
+                    &mut self.query,
+                    &mut self.found,
+                ),
+                TriggerShape::Rect { half_extents } => grid.query_aabb_into(
+                    center - half_extents,
+                    center + half_extents,
+                    zone.mask,
+                    &mut self.query,
+                    &mut self.found,
+                ),
+            }
+            // A zone never reports itself (it appears at most once).
+            if let Some(i) = self.found[start..].iter().position(|&e| e == zone_e) {
+                self.found.remove(start + i);
+            }
+            let current = &self.found[start..];
 
-            for &e in &current {
+            for &e in current {
                 if zone.occupants.contains(&e) {
-                    pending.push(ZoneEvent::Stayed {
+                    self.pending.push(ZoneEvent::Stayed {
                         zone: zone_e,
                         other: e,
                     });
                 } else {
-                    pending.push(ZoneEvent::Entered {
+                    self.pending.push(ZoneEvent::Entered {
                         zone: zone_e,
                         other: e,
                     });
@@ -221,16 +244,17 @@ impl System for TriggerZoneSystem {
             }
             for &e in &zone.occupants {
                 if !current.contains(&e) {
-                    pending.push(ZoneEvent::Exited {
+                    self.pending.push(ZoneEvent::Exited {
                         zone: zone_e,
                         other: e,
                     });
                 }
             }
-            updates.push((zone_e, current));
+            self.spans.push((zone_e, start, self.found.len()));
         }
 
         // Zones gone since last run: exit their occupants once, then forget them.
+        let pending = &mut self.pending;
         self.last_occupants.retain(|zone_e, occupants| {
             if world.get::<TriggerZone>(*zone_e).is_some()
                 && world.get::<Transform>(*zone_e).is_some()
@@ -246,26 +270,25 @@ impl System for TriggerZoneSystem {
 
         // Phase 2 (&mut World): store this frame's occupants for next frame's diff. (The `grid`
         // borrow above has ended — its last use was inside the phase-1 loop.)
-        for (zone_e, current) in updates {
-            if current.is_empty() {
-                self.last_occupants.remove(&zone_e);
-            } else {
-                // Reuse the cached Vec's capacity — no per-frame clone.
-                let cached = self.last_occupants.entry(zone_e).or_default();
-                cached.clear();
-                cached.extend_from_slice(&current);
-            }
+        for &(zone_e, start, end) in &self.spans {
+            let current = &self.found[start..end];
+            // Reuse the cached Vec's capacity — no per-frame clone. An emptied zone keeps its
+            // entry, so refilling it allocates nothing; `retain` above drops vanished zones.
+            let cached = self.last_occupants.entry(zone_e).or_default();
+            cached.clear();
+            cached.extend_from_slice(current);
             if let Some(zone) = world.get_mut::<TriggerZone>(zone_e) {
-                zone.occupants = current;
+                zone.occupants.clear();
+                zone.occupants.extend_from_slice(current);
             }
         }
 
         // Phase 3: flush events, or warn once if the bus is unregistered.
-        if pending.is_empty() {
+        if self.pending.is_empty() {
             return;
         }
         if let Some(bus) = world.resource_mut::<Events<ZoneEvent>>() {
-            for ev in pending {
+            for ev in self.pending.drain(..) {
                 bus.send(ev);
             }
         } else if !self.warned_no_bus {

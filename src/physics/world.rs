@@ -270,6 +270,9 @@ pub struct PhysicsWorld {
     pub(crate) multibody_joint_set: MultibodyJointSet,
     ccd_solver: CCDSolver,
     query_pipeline: QueryPipeline,
+    /// How many times a removal rebuilt the pipeline, for the batch-removal test.
+    #[cfg(test)]
+    query_refreshes: usize,
     /// Set of colliders marked as one-way platforms (block from above only).
     /// `move_character` dynamically ignores collisions with these based on movement direction.
     pub(crate) one_way_colliders: std::collections::HashSet<RapierColliderHandle>,
@@ -301,6 +304,8 @@ impl PhysicsWorld {
             multibody_joint_set: MultibodyJointSet::new(),
             ccd_solver: CCDSolver::new(),
             query_pipeline: QueryPipeline::new(),
+            #[cfg(test)]
+            query_refreshes: 0,
             one_way_colliders: std::collections::HashSet::new(),
             tile_exemptions: std::collections::HashSet::new(),
             move_frame: 0,

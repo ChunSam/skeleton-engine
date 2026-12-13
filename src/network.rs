@@ -121,6 +121,13 @@ fn push_bounded(queue: &mut impl EventQueue, event: NetworkEvent, capacity: usiz
     }
 }
 
+/// The wasm `poll_into`: moves everything to `out` and leaves `buffer` its capacity. Here, not in
+/// `wasm_impl`, so the native tests run the same move.
+#[cfg(any(target_arch = "wasm32", test))]
+fn move_events(buffer: &mut Vec<NetworkEvent>, out: &mut Vec<NetworkEvent>) {
+    out.append(buffer);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn push_event_bounded(
     buffer: &std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<NetworkEvent>>>,
@@ -280,9 +287,12 @@ mod policy_tests {
         push_bounded(&mut wasm, NetworkEvent::TextMessage("ov".into()), cap);
         assert_eq!(summarize(&wasm), vec!["connected", "full:2/2"]);
 
-        // `poll()` is a `std::mem::take` on the wasm side.
-        let drained = std::mem::take(&mut wasm);
+        let capacity = wasm.capacity();
+        let mut drained = Vec::new();
+        move_events(&mut wasm, &mut drained);
         assert_eq!(drained.len(), 2);
+        assert!(wasm.is_empty());
+        assert_eq!(wasm.capacity(), capacity, "the buffer is reused next frame");
 
         push_bounded(&mut wasm, NetworkEvent::TextMessage("after".into()), cap);
         assert_eq!(summarize(&wasm), vec!["text:after"]);

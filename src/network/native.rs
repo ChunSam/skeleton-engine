@@ -499,10 +499,17 @@ impl NetworkClient {
         self.connected.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(super) fn poll(&mut self) -> Vec<NetworkEvent> {
-        match self.event_buffer.lock() {
-            Ok(mut events) => events.drain(..).collect(),
-            Err(_) => Vec::new(),
+        let mut out = Vec::new();
+        self.poll_into(&mut out);
+        out
+    }
+
+    /// Moves every received event to the end of `out`, keeping both buffers' capacity.
+    pub(super) fn poll_into(&mut self, out: &mut Vec<NetworkEvent>) {
+        if let Ok(mut events) = self.event_buffer.lock() {
+            out.extend(events.drain(..));
         }
     }
 }

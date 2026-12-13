@@ -15,6 +15,8 @@ pub struct NetworkSystem {
     /// `pub(super)` so the sibling `tests` module can assert on the flag (it lived in the
     /// same module before the network.rs → network/ split; this keeps that access).
     pub(super) warned_missing_events: bool,
+    /// Scratch for this frame's events, drained before `run` returns.
+    incoming: Vec<NetworkEvent>,
 }
 
 impl NetworkSystem {
@@ -30,17 +32,16 @@ impl NetworkSystem {
 
 impl System for NetworkSystem {
     fn run(&mut self, world: &mut World, _dt: f32) {
-        let incoming: Vec<NetworkEvent> = {
-            match world.resource_mut::<NetworkClient>() {
-                Some(c) => c.poll(),
-                None => return,
-            }
-        };
-        if incoming.is_empty() {
+        self.incoming.clear();
+        match world.resource_mut::<NetworkClient>() {
+            Some(c) => c.poll_into(&mut self.incoming),
+            None => return,
+        }
+        if self.incoming.is_empty() {
             return;
         }
         if let Some(bus) = world.resource_mut::<Events<NetworkEvent>>() {
-            for ev in incoming {
+            for ev in self.incoming.drain(..) {
                 bus.send(ev);
             }
         } else if !self.warned_missing_events {

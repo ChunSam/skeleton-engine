@@ -40,7 +40,7 @@ impl App {
     ///
     /// The third (no `GpuContext` yet) is bounded: it is the wasm-only gap before the async
     /// adapter request resolves, since native exits the event loop when GPU init fails.
-    fn discard_frame_draw_queues(world: &mut crate::ecs::World) {
+    pub(in crate::app) fn discard_frame_draw_queues(world: &mut crate::ecs::World) {
         if let Some(d) = world.resource_mut::<DebugDraw>() {
             d.clear();
         }
