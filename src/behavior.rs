@@ -407,7 +407,7 @@ impl System for BehaviorSystem {
             // PERF: this costs two archetype migrations per entity per frame (take +
             // re-add each call move_entity). Evaluated for v6 and deliberately kept:
             // it is this ECS's documented idiom for "tick a component that needs
-            // &mut World" (TimelineSystem uses the same shape), the cost is bounded
+            // &mut World" the cost is bounded
             // by AI entity count (small Vec/HashMap per move; negligible at <=100
             // entities), and the alternatives are worse — a mem::take swap needs a
             // Default sentinel tree that stays visible on the entity mid-tick, and a

@@ -111,10 +111,9 @@ pub(crate) enum PendingEffect {
 
 /// Find an emitter named `name` across every loaded [`ParticleConfigRegistry`] set (first match).
 pub(crate) fn lookup_emitter(world: &World, name: &str) -> Option<ParticleEmitter> {
-    let reg = world.resource::<ParticleConfigRegistry>()?;
-    reg.names()
-        .iter()
-        .find_map(|set| reg.get(set).and_then(|s| s.emitter(name)))
+    world
+        .resource::<ParticleConfigRegistry>()?
+        .find_emitter(name)
 }
 
 /// Resolve one [`Effect`] into a [`PendingEffect`] (read-only world access).

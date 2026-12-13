@@ -216,8 +216,8 @@ impl System for SkeletalAnimationSystem {
         let animators: Vec<Entity> = world.query::<SkeletalAnimator>().map(|(e, _)| e).collect();
 
         for animator_entity in animators {
-            // 1) Advance time + collect samples (animator borrow ends inside this block)
-            let samples: Vec<(Entity, Vec2, f32, Vec2)> = {
+            // 1) Advance time (the mutable borrow ends inside this block)
+            let tracks = {
                 let Some(anim) = world.get_mut::<SkeletalAnimator>(animator_entity) else {
                     continue;
                 };
@@ -247,26 +247,24 @@ impl System for SkeletalAnimationSystem {
                     // both to an empty clip.
                     anim.time = anim.time.clamp(0.0, duration.max(0.0));
                 }
-                let time = anim.time;
-
-                // borrow workaround: re-read tracks to build a (bone_entity, TRS) list
-                let clip = &anim.clips[anim.current];
-                clip.tracks
-                    .iter()
-                    .filter_map(|track| {
-                        let bone = *anim.bones.get(&track.bone)?;
-                        let (p, r, s) = track.sample(time)?;
-                        Some((bone, p, r, s))
-                    })
-                    .collect()
+                anim.clips[anim.current].tracks.len()
             };
 
-            // 2) After releasing the animator borrow, update each bone Transform
-            for (bone, position, rotation, scale) in samples {
-                if let Some(t) = world.get_mut::<Transform>(bone) {
-                    t.position = position;
-                    t.rotation = rotation;
-                    t.scale = scale;
+            // 2) Sample one track at a time and write its bone's Transform
+            for i in 0..tracks {
+                let sample = world
+                    .get::<SkeletalAnimator>(animator_entity)
+                    .and_then(|anim| {
+                        let track = &anim.clips[anim.current].tracks[i];
+                        let bone = *anim.bones.get(&track.bone)?;
+                        Some((bone, track.sample(anim.time)?))
+                    });
+                if let Some((bone, (position, rotation, scale))) = sample {
+                    if let Some(t) = world.get_mut::<Transform>(bone) {
+                        t.position = position;
+                        t.rotation = rotation;
+                        t.scale = scale;
+                    }
                 }
             }
         }

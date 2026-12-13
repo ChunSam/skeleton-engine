@@ -4,6 +4,33 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.171.0
+
+### Per-frame allocations, second half: animation, dialogue, behaviour, effects
+
+Eight more "(UNMEASURED)" backlog rows, measured on a steady-state frame with a positive control
+that is disturbed just before the measured frame and checked right after it. Figures are
+allocations / bytes per frame:
+
+- **Tile animation** (100 cells): 1 / 800 → 0.
+- **Sprite animation** (100 entities): 300 / 4,000 → 0 — `UvRect` / `BlendWeight` / `BlendUv` are
+  updated in place instead of re-added every frame.
+- **Timeline** (100): 201 / 24,400 → 1 / 800; **skeletal** (100): 101 / 12,000 → 1 / 800 (one entity
+  list each). Timelines are no longer taken out and re-added each frame, so their iteration order
+  is now stable — with two timelines driving the same target, the same one wins every frame.
+- **`BehaviorSystem`** (100 trees): 201 / 10,000 → 101 / 2,400 (one box per tree and one list are
+  accepted). Part of the cost was the ECS: `take_component` dropped and rebuilt the change-tracking
+  sets. It now keeps them; a component added and rewritten in the same tick is still reported only
+  by `query_added`, as before.
+- **Dialogue**, 400 variables: with no box 402 / 27,795 → 0; with a box (registered
+  `DialogueStyle`, no portrait) 3 / 391 while typing, 4 / 523 fully shown, 5 / 530 with two
+  choices — one draw list plus one string per drawn text, which `TextQueue` owns.
+- **`anim_effect`** event frame: 131 / 9,188 → 0 (1 / 44 when it actually applies a flash).
+- **`lookup_emitter`** by name (8 sets): 9 / 224 → 0.
+- **macOS gamepads**: 1 / 152 (idle) and 2 / 176 (two buttons) per event-loop wake → 0.
+- Accepted as measured: CPU particles 2 allocations per frame (bulk buffers), floating text one
+  string per label, GPU particle emission 4–7 per emitting frame.
+
 ## 0.170.0
 
 ### Per-frame allocations measured and removed; bounded A*; batched tile erase

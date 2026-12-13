@@ -130,6 +130,22 @@ impl World {
         true
     }
 
+    /// Records an in-place rewrite of `T` the way `take_component` + `add_component` would:
+    /// *changed*, unless `T` is new this tick — then it stays *added* only, and an earlier
+    /// same-tick *changed* record is dropped.
+    pub(crate) fn mark_rewritten<T: 'static>(&mut self, entity: Entity) {
+        let tid = TypeId::of::<T>();
+        let added = self
+            .added_this_tick
+            .get(&entity)
+            .is_some_and(|tids| tids.contains(&tid));
+        if !added {
+            self.mark_changed::<T>(entity);
+        } else if let Some(set) = self.changed_this_tick.get_mut(&entity) {
+            set.remove(&tid);
+        }
+    }
+
     /// Mutable component accessor that also records a change.
     ///
     /// The returned reference is recorded as changed even if you do not actually modify it.

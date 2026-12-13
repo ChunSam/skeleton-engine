@@ -25,7 +25,7 @@ use serde::Deserialize;
 
 use crate::animation::events::AnimationEvent;
 use crate::ecs::{Events, System, World};
-use crate::effect::{apply_pending, resolve_effect, Effect};
+use crate::effect::{apply_pending, resolve_effect, Effect, PendingEffect};
 
 /// Error returned by [`AnimEffectBindings::from_ron_str`] / [`AnimEffectRegistry::load`].
 ///
@@ -144,6 +144,8 @@ pub struct AnimEffectSystem {
     name: String,
     warned_no_table: bool,
     warned_missing_particles: bool,
+    /// Scratch for one frame\'s resolved effects.
+    actions: Vec<PendingEffect>,
 }
 
 impl AnimEffectSystem {
@@ -153,33 +155,25 @@ impl AnimEffectSystem {
             name: name.into(),
             warned_no_table: false,
             warned_missing_particles: false,
+            actions: Vec::new(),
         }
     }
 }
 
 impl System for AnimEffectSystem {
     fn run(&mut self, world: &mut World, _dt: f32) {
-        // The event snapshot comes FIRST so the overwhelmingly common no-events frame
-        // returns before touching the registry. Cloning the whole binding table and then
-        // discovering there was nothing to do meant every idle frame paid for a deep clone
-        // of every effect binding in the game. Pure reordering — the snapshot needs only
-        // `&World`, so nothing else changes.
-        // 2. Snapshot this frame's animation events as (entity, tag) pairs.
+        // Everything up to `apply_pending` reads through `&World`, so the events and the binding
+        // table are borrowed where they are instead of being copied on every event frame. The
+        // bus is checked first: the common no-events frame never touches the registry.
         let Some(bus) = world.resource::<Events<AnimationEvent>>() else {
             return;
         };
-        let events: Vec<(crate::ecs::Entity, String)> = bus
-            .read()
-            .iter()
-            .map(|e| (e.entity, e.tag.clone()))
-            .collect();
-        if events.is_empty() {
+        if bus.read().is_empty() {
             return;
         }
-        // 1. Clone the active binding table out so we can take `&mut World` later.
         let Some(bindings) = world
             .resource::<AnimEffectRegistry>()
-            .and_then(|r| r.get(&self.name).cloned())
+            .and_then(|r| r.get(&self.name))
         else {
             if !self.warned_no_table {
                 log::warn!(
@@ -191,16 +185,19 @@ impl System for AnimEffectSystem {
             return;
         };
 
-        // 3. Resolve matching effects into a flat action list (read-only world access). Both the
-        //    particle anchor and the flash target are the animating entity (no second anchor here).
-        let mut actions = Vec::new();
+        // Resolve matching effects into a flat action list. Both the particle anchor and the
+        // flash target are the animating entity (no second anchor here).
         let mut missing_particles = false;
-        for (entity, tag) in events {
-            for effect in bindings.effects_for(&tag) {
-                if let Some(pe) =
-                    resolve_effect(world, effect, entity, entity, &mut missing_particles)
-                {
-                    actions.push(pe);
+        for event in bus.read() {
+            for effect in bindings.effects_for(&event.tag) {
+                if let Some(pe) = resolve_effect(
+                    world,
+                    effect,
+                    event.entity,
+                    event.entity,
+                    &mut missing_particles,
+                ) {
+                    self.actions.push(pe);
                 }
             }
         }
@@ -213,8 +210,7 @@ impl System for AnimEffectSystem {
             self.warned_missing_particles = true;
         }
 
-        // 4. Apply the actions (mutating world access).
-        apply_pending(world, actions);
+        apply_pending(world, self.actions.drain(..));
     }
 
     fn name(&self) -> &'static str {

@@ -281,24 +281,31 @@ impl Default for AnimatedTileSystem {
     }
 }
 
+/// Advances one cell's clock and returns the UV of the frame it is now on.
+fn advance(cell: &mut AnimatedTileCell, dt: f32) -> Option<UvRect> {
+    // Wrap into one cycle: an ever-growing f32 loses `dt` to rounding once its ulp passes 2·dt
+    // (~2.4 days at 60 Hz from 2^17 s on) and the animation freezes.
+    let total = cell.frame_time.max(f32::EPSILON) * cell.frame_uvs.len().max(1) as f32;
+    cell.elapsed = (cell.elapsed + dt) % total;
+    cell.frame_uvs.get(cell.current_frame()).copied()
+}
+
 impl System for AnimatedTileSystem {
     fn run(&mut self, world: &mut World, dt: f32) {
-        // Collect entities that need updating to avoid borrow conflicts.
-        let animated: Vec<crate::ecs::Entity> =
-            world.query::<AnimatedTileCell>().map(|(e, _)| e).collect();
-
-        for entity in animated {
-            // Advance the clock.
+        for (_, cell, uv) in world.query2_mut::<AnimatedTileCell, UvRect>() {
+            if let Some(frame_uv) = advance(cell, dt) {
+                *uv = frame_uv;
+            }
+        }
+        // A cell without a `UvRect` still keeps time. Empty (so unallocated) for every entity
+        // `TilemapSystem` spawns.
+        let bare: Vec<crate::ecs::Entity> = world
+            .query_without::<AnimatedTileCell, UvRect>()
+            .map(|(e, _)| e)
+            .collect();
+        for entity in bare {
             if let Some(cell) = world.get_mut::<AnimatedTileCell>(entity) {
-                // Wrap into one cycle: an ever-growing f32 loses `dt` to rounding once its ulp
-                // passes 2·dt (~2.4 days at 60 Hz from 2^17 s on) and the animation freezes.
-                let total = cell.frame_time.max(f32::EPSILON) * cell.frame_uvs.len().max(1) as f32;
-                cell.elapsed = (cell.elapsed + dt) % total;
-                let frame = cell.current_frame();
-                let uv = cell.frame_uvs.get(frame).copied();
-                if let (Some(uv_rect), Some(uv_comp)) = (uv, world.get_mut::<UvRect>(entity)) {
-                    *uv_comp = uv_rect;
-                }
+                advance(cell, dt);
             }
         }
     }

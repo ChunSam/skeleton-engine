@@ -77,6 +77,11 @@ impl<V> RonRegistry<V> {
         self.items.get(name)
     }
 
+    /// Every entry, in no particular order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &V)> {
+        self.items.iter().map(|(n, v)| (n.as_str(), v))
+    }
+
     /// Sorted list of registered names.
     pub fn names(&self) -> Vec<String> {
         let mut v: Vec<String> = self.items.keys().cloned().collect();

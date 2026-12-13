@@ -7,13 +7,33 @@ impl World {
     /// Removes component T from an entity. Does not panic if the component is absent.
     pub fn remove_component<T: 'static>(&mut self, entity: Entity) {
         let tid = TypeId::of::<T>();
+        if !self.detach_component(entity, tid) {
+            return;
+        }
+        if let Some(s) = self.added_this_tick.get_mut(&entity) {
+            s.remove(&tid);
+            if s.is_empty() {
+                self.added_this_tick.remove(&entity);
+            }
+        }
+        if let Some(s) = self.changed_this_tick.get_mut(&entity) {
+            s.remove(&tid);
+            if s.is_empty() {
+                self.changed_this_tick.remove(&entity);
+            }
+        }
+    }
+
+    /// The archetype move of [`remove_component`](World::remove_component), leaving change
+    /// tracking alone. Returns `false` if there was nothing to remove.
+    fn detach_component(&mut self, entity: Entity, tid: TypeId) -> bool {
         let (arch_id, _) = match self.entity_location.get(&entity) {
             Some(&loc) => loc,
-            None => return,
+            None => return false,
         };
 
         if !self.archetypes[arch_id].contains(tid) {
-            return;
+            return false;
         }
 
         // Built into the reused `sig_scratch` rather than a fresh `Vec`: on the common path the
@@ -32,18 +52,7 @@ impl World {
         self.sig_scratch = new_sig;
 
         self.move_entity(entity, new_arch_id);
-        if let Some(s) = self.added_this_tick.get_mut(&entity) {
-            s.remove(&tid);
-            if s.is_empty() {
-                self.added_this_tick.remove(&entity);
-            }
-        }
-        if let Some(s) = self.changed_this_tick.get_mut(&entity) {
-            s.remove(&tid);
-            if s.is_empty() {
-                self.changed_this_tick.remove(&entity);
-            }
-        }
+        true
     }
 
     /// Removes component T from an entity and returns its value. Returns None if absent.
@@ -62,9 +71,10 @@ impl World {
     pub fn take_component<T: Send + Sync + 'static>(&mut self, entity: Entity) -> Option<T> {
         let tid = TypeId::of::<T>();
         // `take_component` is one half of the take → mutate → put-back idiom that
-        // `BehaviorSystem` and `TimelineSystem` run every frame, so note which change-tracking
-        // bucket the component sits in *before* the `remove_component` below clears both of
-        // them. `add_component` reads it back to classify the put-back correctly.
+        // `BehaviorSystem` runs every frame, so note here whether the component is new this tick.
+        // `detach_component` below leaves both tracking sets as they are; step 3 then records the
+        // TypeId in one and removes it from the other, and `add_component` reads that back to
+        // classify the put-back.
         let was_added_this_tick = self
             .added_this_tick
             .get(&entity)
@@ -94,25 +104,19 @@ impl World {
                 .expect("take_component: column keyed by TypeId::of::<T>() holds T")
         }; // archetypes borrow released
            // Step 2: remove the slot (which now holds the placeholder) from the archetype
-        self.remove_component::<T>(entity);
-        // Step 3: re-arm the bucket `remove_component` just cleared. A component that was
-        // already on the entity when the tick began comes back as *changed*; one that was
-        // genuinely new this tick stays *added* across the round trip. Costs the same single
-        // `HashSet` insert the `add_component` put-back used to pay, so per-frame allocation is
-        // unchanged.
-        //
-        // ⚠️ That last sentence used to cite `tests/per_frame_alloc.rs`, which has never covered
-        // this path (`grep -c 'take_component' tests/per_frame_alloc.rs` → 0). The accounting is
-        // still right — it is one `HashSet` insert either way, readable here — but it is *reasoned*,
-        // not measured, and a citation to a file that does not test it made it look measured. What
-        // would settle it: a case in that file taking and re-adding a component on an entity
-        // already carrying it, asserting the round trip allocates no more than the bare
-        // `add_component` put-back.
-        let bucket = if was_added_this_tick {
-            &mut self.added_this_tick
+        self.detach_component(entity, tid);
+        // Step 3: tracking. A component that was already on the entity when the tick began comes
+        // back as *changed*; one that was genuinely new this tick stays *added* across the round
+        // trip. The emptied sets are kept, not dropped: dropping one here cost a fresh `HashSet`
+        // per entity per frame (`behavior_system_costs_one_box_per_tree_and_one_list`).
+        let (bucket, other) = if was_added_this_tick {
+            (&mut self.added_this_tick, &mut self.changed_this_tick)
         } else {
-            &mut self.changed_this_tick
+            (&mut self.changed_this_tick, &mut self.added_this_tick)
         };
+        if let Some(set) = other.get_mut(&entity) {
+            set.remove(&tid);
+        }
         bucket.entry(entity).or_default().insert(tid);
         Some(value)
     }
