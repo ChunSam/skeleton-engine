@@ -15,10 +15,12 @@
 #![cfg(target_os = "macos")]
 
 use crate::input::{GamepadAxis, GamepadButton, GamepadState};
+use objc2::rc::Retained;
 use objc2_game_controller::{GCController, GCExtendedGamepad};
+use std::cell::RefCell;
 
-/// Polls the GameController framework and writes each connected pad into `state` (slots 0..4, in
-/// controller-array order). Slots past the live controller count are disconnected.
+/// Polls the GameController framework and writes each connected pad into `state`. A controller
+/// keeps the slot it was first given (identified by its object address); unplugging another pad does not move it.
 ///
 /// Stick / D-pad Y is negated to match the engine's `AxisBinding` convention (up = −Y), so games
 /// written against the gilrs path behave identically on macOS.
@@ -27,25 +29,30 @@ pub(crate) fn poll(state: &mut GamepadState) {
     // (this runs from the winit event loop), where the framework services its run loop and updates
     // the element snapshots. Each call only reads a retained snapshot value.
     let controllers = unsafe { GCController::controllers() };
-    let count = controllers.len();
-    for pad in 0..4 {
-        let controller = (pad < count)
-            .then(|| controllers.get_retained(pad))
-            .flatten();
-        let Some(controller) = controller else {
-            state.disconnect_macos(pad);
-            continue;
-        };
-        match unsafe { controller.extendedGamepad() } {
-            Some(gp) => {
-                let (buttons, axes) = unsafe { read_extended(&gp) };
-                state.apply_macos_snapshot(pad, &buttons, &axes);
+    let id_of = |c: &Retained<GCController>| Retained::as_ptr(c) as usize;
+    HELD.with_borrow_mut(|(held, current)| {
+        current.extend((0..controllers.len()).filter_map(|i| controllers.get_retained(i)));
+        state.sync_pads(held, current, id_of, |state, controller| {
+            let id = id_of(controller);
+            match unsafe { controller.extendedGamepad() } {
+                Some(gp) => {
+                    let (buttons, axes) = unsafe { read_extended(&gp) };
+                    state.apply_pad_snapshot(id, &buttons, &axes);
+                }
+                // Connected but no extended (dual-stick) profile — keep the slot present but empty.
+                None => state.apply_pad_snapshot(id, &[], &[]),
             }
-            // Connected but no extended (dual-stick) profile — keep the slot present but empty.
-            None => state.apply_macos_snapshot(pad, &[], &[]),
-        }
-    }
+        });
+    });
 }
+
+thread_local! {
+    /// The controllers of the previous poll and the scratch list for this one (main thread only).
+    /// See [`GamepadState::sync_pads`] for why the previous ones stay retained.
+    static HELD: RefCell<(Controllers, Controllers)> = Default::default();
+}
+
+type Controllers = Vec<Retained<GCController>>;
 
 type Buttons = [(GamepadButton, bool); 16];
 type Axes = [(GamepadAxis, f32); 8];

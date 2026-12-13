@@ -969,7 +969,7 @@ impl App {
             // so a flaky controller degrades gamepad input instead of crashing the whole app.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut evs = Vec::new();
-                while let Some(event) = gilrs.next_event() {
+                while let Some(event) = crate::input::next_gilrs_event(gilrs) {
                     evs.push(event);
                 }
                 evs
@@ -994,8 +994,8 @@ impl App {
             return;
         }
         if let Some(state) = self.world.resource_mut::<GamepadState>() {
-            for event in events {
-                state.process_event(event);
+            for (event, zone) in events {
+                state.process_event(event, zone);
             }
         }
     }

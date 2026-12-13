@@ -4,6 +4,29 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.172.0
+
+### Gamepads: stable slots, one dead-zone policy, pads present at startup
+
+The three gamepad rows the review filed as "needs hardware". All three were confirmed from source
+and fixed with unit tests; **none was checked on a real pad.**
+
+- **Slots are pinned by device id on every backend.** macOS used the controller list's order, so
+  unplugging pad 0 moved pad 1 into slot 0 (P2 drove P1) with fake edges. macOS identifies a pad by
+  its controller object, held alive across a poll so its address cannot be reused mid-compare.
+- **One dead-zone formula, the device's own threshold.** gilrs filtered axes with its own dead zone
+  and macOS passed raw values. gilrs's dead-zone and jitter filters are now off and the engine
+  applies one radial formula in `axis()`, using the threshold gilrs reports for the device (0.1 if
+  none) and 0.1 on macOS — so Linux/XInput/WGI keep their thresholds and macOS gains one (a raw 0.5
+  now reads about 0.44 there). Unlike gilrs, a diagonal is computed from both axes' latest raw values.
+  The 0.01 jitter rule is kept, compared against the filtered output as gilrs did.
+- **Analog triggers reported as button values** (gilrs maps them to `LeftTrigger2`/`RightTrigger2`
+  `ButtonChanged`) now reach the trigger axes.
+- **Pads connected before start get a slot.** gilrs's Linux and XInput backends send no `Connected`
+  for them, so they were ignored; `App::new` now seeds the already-connected pads.
+- **`GamepadState` survives a scene reset** — gilrs does not re-send `Connected`, so a reset used to
+  orphan every pad.
+
 ## 0.171.0
 
 ### Per-frame allocations, second half: animation, dialogue, behaviour, effects
