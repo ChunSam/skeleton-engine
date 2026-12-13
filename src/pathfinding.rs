@@ -210,6 +210,26 @@ fn reconstruct_path(came_from: &HashMap<IVec2, IVec2>, goal: IVec2) -> Vec<IVec2
 /// value is optimal the first time it is popped. Skipping stale duplicate heap entries for
 /// already-closed nodes therefore preserves shortest-path guarantees.
 pub fn find_path(grid: &PathGrid, start: IVec2, goal: IVec2) -> Option<Vec<IVec2>> {
+    find_path_bounded(grid, start, goal, usize::MAX)
+}
+
+/// [`find_path`] with a search limit: gives up with `None` rather than expand more than
+/// `max_expanded` cells.
+///
+/// The count is of **distinct** expanded cells: the start is one; the goal (reaching it ends the
+/// search) and stale duplicate heap entries are not. `start == goal` needs no search, so it
+/// succeeds even with a limit of 0.
+///
+/// An unreachable (but walkable) goal otherwise floods the whole connected region before
+/// answering — milliseconds per query on a few-hundred-cell-wide map. A limit also rejects a
+/// reachable goal whose path needs more expansions than that, so size it from the longest detour
+/// your agents should follow.
+pub fn find_path_bounded(
+    grid: &PathGrid,
+    start: IVec2,
+    goal: IVec2,
+    max_expanded: usize,
+) -> Option<Vec<IVec2>> {
     // goal is blocked — return None immediately. Checked before the start == goal
     // short-circuit so a blocked start==goal cell yields None, not Some([blocked]).
     if !grid.is_walkable(goal.x, goal.y) {
@@ -240,6 +260,10 @@ pub fn find_path(grid: &PathGrid, start: IVec2, goal: IVec2) -> Option<Vec<IVec2
         while let Some(Node { pos: current, .. }) = s.open.pop() {
             if current == goal {
                 return Some(reconstruct_path(&s.came_from, current));
+            }
+
+            if s.closed.len() >= max_expanded && !s.closed.contains(&current) {
+                return None;
             }
 
             // already closed — stale duplicate entry, skip re-expansion
@@ -316,6 +340,16 @@ thread_local! {
 /// Returns the path **excluding the start and including the goal**, or `None` if no path
 /// exists (same endpoint convention as [`find_path`]).
 pub fn find_path_diagonal(grid: &PathGrid, start: IVec2, goal: IVec2) -> Option<Vec<IVec2>> {
+    find_path_diagonal_bounded(grid, start, goal, usize::MAX)
+}
+
+/// [`find_path_diagonal`] with a search limit — see [`find_path_bounded`].
+pub fn find_path_diagonal_bounded(
+    grid: &PathGrid,
+    start: IVec2,
+    goal: IVec2,
+    max_expanded: usize,
+) -> Option<Vec<IVec2>> {
     // goal is blocked — return None immediately. Checked before the start == goal
     // short-circuit so a blocked start==goal cell yields None, not Some([blocked]).
     if !grid.is_walkable(goal.x, goal.y) {
@@ -346,6 +380,10 @@ pub fn find_path_diagonal(grid: &PathGrid, start: IVec2, goal: IVec2) -> Option<
         while let Some(Node { pos: current, .. }) = s.open.pop() {
             if current == goal {
                 return Some(reconstruct_path(&s.came_from, current));
+            }
+
+            if s.closed.len() >= max_expanded && !s.closed.contains(&current) {
+                return None;
             }
 
             // stale duplicate entry — already expanded with optimal cost
@@ -728,5 +766,47 @@ mod tests {
     fn overflowing_grid_dims_are_empty() {
         let grid = PathGrid::new(i32::MAX, 2);
         assert!(!grid.is_walkable(0, 0));
+    }
+
+    #[test]
+    fn a_search_limit_stops_an_unreachable_goal_early() {
+        let mut grid = PathGrid::new(64, 64);
+        let goal = IVec2::new(62, 62);
+        for (dir, _) in NEIGHBORS_8 {
+            grid.set_walkable(goal.x + dir.x, goal.y + dir.y, false);
+        }
+        let expanded = || ASTAR_SCRATCH.with(|s| s.borrow().closed.len());
+        let expanded_diag = || ASTAR_SCRATCH_DIAG.with(|s| s.borrow().closed.len());
+
+        // Control: unbounded, the whole connected region is expanded.
+        let region = 64 * 64 - 9;
+        assert_eq!(find_path(&grid, IVec2::ZERO, goal), None);
+        assert_eq!(expanded(), region);
+        assert_eq!(find_path_diagonal(&grid, IVec2::ZERO, goal), None);
+        assert_eq!(expanded_diag(), region);
+
+        assert_eq!(find_path_bounded(&grid, IVec2::ZERO, goal, 100), None);
+        assert_eq!(expanded(), 100);
+        assert_eq!(
+            find_path_diagonal_bounded(&grid, IVec2::ZERO, goal, 100),
+            None
+        );
+        assert_eq!(expanded_diag(), 100);
+
+        // A limit that is large enough changes nothing.
+        let near = IVec2::new(5, 0);
+        assert_eq!(
+            find_path_bounded(&grid, IVec2::ZERO, near, 5),
+            find_path(&grid, IVec2::ZERO, near)
+        );
+        assert_eq!(find_path_bounded(&grid, IVec2::ZERO, near, 4), None);
+
+        // Standing on the goal needs no expansion at all.
+        let here = Some(vec![IVec2::ZERO]);
+        assert_eq!(find_path_bounded(&grid, IVec2::ZERO, IVec2::ZERO, 0), here);
+        assert_eq!(
+            find_path_diagonal_bounded(&grid, IVec2::ZERO, IVec2::ZERO, 0),
+            here
+        );
     }
 }

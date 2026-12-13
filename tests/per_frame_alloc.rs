@@ -1022,3 +1022,249 @@ fn archetype_transition_bytes_do_not_scale_with_entity_width() {
         (wide / narrow - 1.0) * 100.0
     );
 }
+
+// ── Profiling, network poll, zone effects, trigger zones (v0.170.0) ────────────────────────────
+
+/// The profiler's timing buffer and system names: `step_headless` runs the same schedule loop as
+/// a windowed frame. Measured before the fix: 41 allocations per frame with 40 named systems.
+#[test]
+fn profiling_does_not_allocate_per_frame() {
+    struct Noop;
+    impl System for Noop {
+        fn run(&mut self, _: &mut World, _: f32) {}
+        fn name(&self) -> &'static str {
+            "Noop"
+        }
+    }
+    let mut app = engine::App::new();
+    for _ in 0..40 {
+        app.add_system(Noop);
+    }
+    for _ in 0..WARMUP_FRAMES {
+        app.step_headless(1.0 / 60.0);
+    }
+    // Control: scribble over the names (same length, so restoring them needs no new buffer).
+    // Only a measured frame that really records can put them back.
+    let recorded = app.world.resource_mut::<engine::ProfilerData>().unwrap();
+    for system in recorded.systems.iter_mut().filter(|s| s.name == "Noop") {
+        system.name.replace_range(.., "????");
+    }
+    let measured = measure(|| app.step_headless(1.0 / 60.0));
+    let recorded = app.world.resource::<engine::ProfilerData>().unwrap();
+    assert_eq!(
+        recorded.systems.iter().filter(|s| s.name == "Noop").count(),
+        40,
+        "control: the measured frame recorded every system"
+    );
+    assert_no_steady_state_allocation("App::step_headless profiling", measured);
+}
+
+/// A frame with network events. The message strings are allocated on the socket thread, which
+/// this thread's counter does not see; what is measured is the hand-over to `Events`.
+/// Measured before the fix: 1 allocation, 256 bytes, per frame with 8 events.
+#[test]
+fn network_system_does_not_allocate_on_a_frame_with_events() {
+    use engine::{NetworkClient, NetworkEvent, NetworkSystem};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel::<usize>();
+    let (queued_tx, queued) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let stream = listener.accept().unwrap().0;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut ws = tungstenite::accept(stream).unwrap();
+        while let Ok(n) = rx.recv() {
+            for _ in 0..n {
+                ws.send(tungstenite::Message::text("x")).unwrap();
+            }
+            // The client reads frames in order and queues each message before reading the next,
+            // so its pong proves all `n` are in the receive queue.
+            ws.send(tungstenite::Message::Ping(Default::default()))
+                .unwrap();
+            while !ws.read().unwrap().is_pong() {}
+            queued_tx.send(()).unwrap();
+        }
+    });
+    let mut world = World::new();
+    world.insert_resource(NetworkClient::connect(&url));
+    world.insert_resource(Events::<NetworkEvent>::default());
+    let mut system = NetworkSystem::new();
+
+    let mut worst = (0, 0);
+    for round in 0..WARMUP_FRAMES + 2 {
+        tx.send(8).unwrap();
+        queued
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the client never answered the ping");
+        let measured = measure(|| system.run(&mut world, 1.0 / 60.0));
+        let bus = world.resource_mut::<Events<NetworkEvent>>().unwrap();
+        let messages = bus
+            .read()
+            .iter()
+            .filter(|e| matches!(e, NetworkEvent::TextMessage(_)))
+            .count();
+        bus.flush();
+        if round >= WARMUP_FRAMES {
+            assert_eq!(
+                messages, 8,
+                "control: the frame under measurement had events"
+            );
+            worst = worst.max(measured);
+        }
+    }
+    drop(tx);
+    server.join().unwrap();
+    assert_no_steady_state_allocation("NetworkSystem (8 events)", worst);
+}
+
+/// `Stayed` fires every frame while anyone is inside. Measured before the fix with 64 tags:
+/// 131 allocations / 9,686 bytes per frame — a deep copy of the table, even with no `Stayed` rule.
+#[test]
+fn zone_effect_system_stayed_frame_does_not_copy_the_table() {
+    fn frame(on: ZonePhase) -> ((usize, usize), bool) {
+        let mut world = World::new();
+        world.insert_resource(Events::<ZoneEvent>::default());
+        let mut bindings = ZoneEffectBindings::default();
+        for i in 0..64 {
+            let effect = Effect::Flash {
+                color: (1.0, 1.0, 1.0, 1.0),
+                secs: 0.1,
+            };
+            bindings
+                .bindings
+                .insert(format!("tag{i}"), vec![ZoneEffectRule { on, effect }]);
+        }
+        let mut reg = ZoneEffectRegistry::default();
+        reg.insert("fx", bindings);
+        world.insert_resource(reg);
+        let zone = world.spawn();
+        world.add_component(zone, Tag("tag0".to_string()));
+        let other = world.spawn();
+        world.add_component(other, Sprite::default());
+        let bus = world.resource_mut::<Events<ZoneEvent>>().unwrap();
+        bus.send(ZoneEvent::Stayed { zone, other });
+        let mut system = ZoneEffectSystem::new("fx");
+        for _ in 0..WARMUP_FRAMES {
+            system.run(&mut world, 1.0 / 60.0);
+        }
+        let mut worst = (0, 0);
+        for _ in 0..2 {
+            // Control: only a measured frame that applies the effect restores `secs`.
+            if let Some(flash) = world.get_mut::<HitFlash>(other) {
+                flash.secs = 9.0;
+            }
+            worst = worst.max(measure(|| system.run(&mut world, 1.0 / 60.0)));
+            if on == ZonePhase::Stayed {
+                assert_eq!(world.get::<HitFlash>(other).unwrap().secs, 0.1);
+            }
+        }
+        (worst, world.get::<HitFlash>(other).is_some())
+    }
+
+    let (idle, flashed) = frame(ZonePhase::Entered);
+    assert!(!flashed);
+    assert_no_steady_state_allocation("ZoneEffectSystem (Stayed, no rule for it)", idle);
+
+    // Control: the same frame with a Stayed rule reaches it and applies the effect. The one
+    // allocation is re-adding the HitFlash component, not the table.
+    let (applied, flashed) = frame(ZonePhase::Stayed);
+    assert!(flashed);
+    assert_eq!(applied.0, 1, "a Stayed flash cost {applied:?}");
+}
+
+/// Ten zones of five, centred in their 128 px grid cells: radius 20 stays inside one cell,
+/// radius 200 spans several (with deduplication). Returns the zones' occupants too.
+fn zone_world(radius: f32) -> (World, Vec<Entity>) {
+    use engine::TriggerZone;
+
+    let mut world = World::new();
+    world.insert_resource(Events::<ZoneEvent>::default());
+    let mut occupants = Vec::new();
+    for z in 0..10 {
+        let at = Transform {
+            position: Vec2::new(z as f32 * 1024.0 + 64.0, 64.0),
+            ..Default::default()
+        };
+        let zone = world.spawn();
+        world.add_component(zone, at.clone());
+        world.add_component(zone, TriggerZone::circle(radius));
+        for _ in 0..5 {
+            let e = world.spawn();
+            world.add_component(e, at.clone());
+            world.add_component(e, Collider::Circle { radius: 4.0 });
+            occupants.push(e);
+        }
+    }
+    (world, occupants)
+}
+
+/// Occupied zones, over both query paths. Measured before the fix: 38 allocations / 2,832 bytes
+/// (single cell), 68 / 4,312 (several cells).
+#[test]
+fn trigger_zone_system_steady_state_does_not_allocate() {
+    use engine::{CollisionGridSystem, TriggerZoneSystem};
+
+    for radius in [20.0, 200.0] {
+        let (mut world, _) = zone_world(radius);
+        CollisionGridSystem::new(128.0).run(&mut world, 0.0);
+        let mut system = TriggerZoneSystem::default();
+        let mut worst = (0, 0);
+        for frame in 0..WARMUP_FRAMES + 2 {
+            let measured = measure(|| system.run(&mut world, 1.0 / 60.0));
+            let bus = world.resource_mut::<Events<ZoneEvent>>().unwrap();
+            if frame >= WARMUP_FRAMES {
+                let stayed = bus
+                    .read()
+                    .iter()
+                    .filter(|e| matches!(e, ZoneEvent::Stayed { .. }))
+                    .count();
+                assert_eq!(stayed, 50, "control: every occupant stayed");
+                worst = worst.max(measured);
+            }
+            bus.flush();
+        }
+        assert_no_steady_state_allocation("TriggerZoneSystem", worst);
+    }
+}
+
+/// Everyone walks out of every zone and back in, over and over: an emptied zone keeps its
+/// buffers. The grid rebuild between frames is outside the measurement.
+#[test]
+fn trigger_zone_system_does_not_allocate_when_occupants_leave_and_return() {
+    use engine::{CollisionGridSystem, TriggerZoneSystem};
+
+    for radius in [20.0, 200.0] {
+        let (mut world, occupants) = zone_world(radius);
+        let mut grid = CollisionGridSystem::new(128.0);
+        let mut system = TriggerZoneSystem::default();
+        let mut worst = (0, 0);
+        for frame in 0..12 {
+            let inside = frame % 2 == 0;
+            for &e in &occupants {
+                let y = if inside { 64.0 } else { 5000.0 };
+                world.get_mut::<Transform>(e).unwrap().position.y = y;
+            }
+            grid.run(&mut world, 0.0);
+            let measured = measure(|| system.run(&mut world, 1.0 / 60.0));
+            let bus = world.resource_mut::<Events<ZoneEvent>>().unwrap();
+            let changed = bus
+                .read()
+                .iter()
+                .filter(|e| match e {
+                    ZoneEvent::Entered { .. } => inside,
+                    ZoneEvent::Exited { .. } => !inside,
+                    ZoneEvent::Stayed { .. } => false,
+                })
+                .count();
+            assert_eq!(changed, 50, "control: everyone crossed on frame {frame}");
+            bus.flush();
+            if frame >= 6 {
+                worst = worst.max(measured);
+            }
+        }
+        assert_no_steady_state_allocation("TriggerZoneSystem (leave and return)", worst);
+    }
+}

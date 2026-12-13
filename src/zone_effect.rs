@@ -22,8 +22,8 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
-use crate::ecs::{Entity, Events, System, World};
-use crate::effect::{apply_pending, resolve_effect, Effect, EffectAnchor};
+use crate::ecs::{Events, System, World};
+use crate::effect::{apply_pending, resolve_effect, Effect, EffectAnchor, PendingEffect};
 use crate::prefab::Tag;
 use crate::trigger_zone::ZoneEvent;
 
@@ -166,6 +166,8 @@ pub struct ZoneEffectSystem {
     name: String,
     warned_no_table: bool,
     warned_missing_particles: bool,
+    /// Scratch for this frame's resolved effects, drained before `run` returns.
+    actions: Vec<PendingEffect>,
 }
 
 impl ZoneEffectSystem {
@@ -175,37 +177,25 @@ impl ZoneEffectSystem {
             name: name.into(),
             warned_no_table: false,
             warned_missing_particles: false,
+            actions: Vec::new(),
         }
     }
 }
 
 impl System for ZoneEffectSystem {
     fn run(&mut self, world: &mut World, _dt: f32) {
-        // The event snapshot comes FIRST so the overwhelmingly common no-events frame
-        // returns before touching the registry. Cloning the whole binding table and then
-        // discovering there was nothing to do meant every idle frame paid for a deep clone
-        // of every effect binding in the game. Pure reordering — the snapshot needs only
-        // `&World`, so nothing else changes.
-        // 2. Snapshot this frame's zone events as (phase, zone, other) triples.
+        // Everything up to `apply_pending` reads through `&World`, so the bus and the binding
+        // table are borrowed where they are: `Stayed` fires every frame someone is inside, and
+        // copying either would be paid on each of those frames.
         let Some(bus) = world.resource::<Events<ZoneEvent>>() else {
             return;
         };
-        let events: Vec<(ZonePhase, Entity, Entity)> = bus
-            .read()
-            .iter()
-            .map(|e| match *e {
-                ZoneEvent::Entered { zone, other } => (ZonePhase::Entered, zone, other),
-                ZoneEvent::Stayed { zone, other } => (ZonePhase::Stayed, zone, other),
-                ZoneEvent::Exited { zone, other } => (ZonePhase::Exited, zone, other),
-            })
-            .collect();
-        if events.is_empty() {
+        if bus.read().is_empty() {
             return;
         }
-        // 1. Clone the active binding table out so we can take `&mut World` later.
         let Some(bindings) = world
             .resource::<ZoneEffectRegistry>()
-            .and_then(|r| r.get(&self.name).cloned())
+            .and_then(|r| r.get(&self.name))
         else {
             if !self.warned_no_table {
                 log::warn!(
@@ -217,16 +207,20 @@ impl System for ZoneEffectSystem {
             return;
         };
 
-        // 3. Resolve matching rules into a flat action list (read-only world access). A zone's Tag
-        //    names the rule key; `at` picks a SpawnParticles anchor (entrant vs zone), while a Flash
-        //    always targets the entrant.
-        let mut actions = Vec::new();
+        // Resolve matching rules into a flat action list. A zone's Tag names the rule key; `at`
+        // picks a SpawnParticles anchor (entrant vs zone), while a Flash always targets the
+        // entrant.
         let mut missing_particles = false;
-        for (phase, zone, other) in events {
-            let Some(tag) = world.get::<Tag>(zone).map(|t| t.0.clone()) else {
+        for event in bus.read() {
+            let (phase, zone, other) = match *event {
+                ZoneEvent::Entered { zone, other } => (ZonePhase::Entered, zone, other),
+                ZoneEvent::Stayed { zone, other } => (ZonePhase::Stayed, zone, other),
+                ZoneEvent::Exited { zone, other } => (ZonePhase::Exited, zone, other),
+            };
+            let Some(tag) = world.get::<Tag>(zone) else {
                 continue;
             };
-            for rule in bindings.rules_for(&tag) {
+            for rule in bindings.rules_for(&tag.0) {
                 if rule.on != phase {
                     continue;
                 }
@@ -244,7 +238,7 @@ impl System for ZoneEffectSystem {
                     other,
                     &mut missing_particles,
                 ) {
-                    actions.push(pe);
+                    self.actions.push(pe);
                 }
             }
         }
@@ -257,8 +251,7 @@ impl System for ZoneEffectSystem {
             self.warned_missing_particles = true;
         }
 
-        // 4. Apply the actions (mutating world access).
-        apply_pending(world, actions);
+        apply_pending(world, self.actions.drain(..));
     }
 
     fn name(&self) -> &'static str {
@@ -271,6 +264,7 @@ mod tests {
     use super::*;
     use crate::color::Color;
     use crate::components::{Sprite, Transform};
+    use crate::ecs::Entity;
     use crate::hit_flash::HitFlash;
     use crate::particle::{ParticleBurst, ParticleConfigRegistry};
     use glam::Vec2;

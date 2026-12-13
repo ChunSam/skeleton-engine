@@ -110,6 +110,8 @@ pub struct App {
     ///
     /// Currently always 1: `HierarchySystem` is the only engine-forced built-in.
     builtin_tail_count: usize,
+    /// Per-frame scratch: `(system index, name, microseconds)` for the profiler.
+    timings: Vec<(usize, &'static str, u64)>,
     /// Execution order computed by `compute_order` (list of indices).
     exec_order: Vec<usize>,
     /// True when `system_meta` has changed — triggers a recompute on the next frame.
@@ -233,6 +235,7 @@ impl App {
             systems: Vec::new(),
             system_meta: Vec::new(),
             builtin_tail_count: 0,
+            timings: Vec::new(),
             exec_order: Vec::new(),
             schedule_dirty: true,
             disabled_sets: std::collections::HashSet::new(),
@@ -1731,5 +1734,65 @@ mod tests {
             // Call the trait method with a path that won't match any table → no-op, no crash.
             HotReloadable::reload_path(&mut reg, "nonexistent/path.ron");
         }
+    }
+
+    #[test]
+    fn step_headless_keeps_only_the_last_steps_draw_commands() {
+        struct PushOne;
+        impl crate::ecs::System for PushOne {
+            fn run(&mut self, world: &mut crate::ecs::World, _: f32) {
+                use crate::renderer::{DrawImage, DrawRect, DrawText, TextQueue};
+                let color = crate::color::Color::WHITE;
+                if let Some(q) = world.resource_mut::<crate::renderer::UiQueue>() {
+                    q.push(DrawRect::new(0.0, 0.0, 1.0, 1.0, color));
+                }
+                if let Some(q) = world.resource_mut::<crate::renderer::UiImageQueue>() {
+                    q.push(DrawImage::textured(0.0, 0.0, 1.0, 1.0, "a.png"));
+                }
+                if let Some(q) = world.resource_mut::<TextQueue>() {
+                    q.push(DrawText::new("a", glam::Vec2::ZERO, 12.0, color));
+                }
+                if let Some(d) = world.resource_mut::<crate::resources::DebugDraw>() {
+                    d.rect(glam::Vec2::ZERO, glam::Vec2::ONE, color);
+                }
+            }
+        }
+        let mut app = App::new();
+        app.add_system(PushOne);
+        for _ in 0..5 {
+            app.step_headless(1.0 / 60.0);
+        }
+        let world = &app.world;
+        assert_eq!(
+            world
+                .resource::<crate::renderer::UiQueue>()
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        assert_eq!(
+            world
+                .resource::<crate::renderer::UiImageQueue>()
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        assert_eq!(
+            world
+                .resource::<crate::renderer::TextQueue>()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            world
+                .resource::<crate::resources::DebugDraw>()
+                .unwrap()
+                .shapes
+                .len(),
+            1
+        );
     }
 }

@@ -165,6 +165,9 @@ impl App {
     /// with an [`InputScript`](crate::InputScript) to synthesize input, which is registered
     /// persistent so a run in progress survives the very transition under test.
     ///
+    /// The draw queues (`DebugDraw`, `UiQueue`, `UiImageQueue`, `TextQueue`) are emptied at the
+    /// start of each step: after a call they hold only what that step pushed.
+    ///
     /// Do **not** call this from a game that also calls [`run`](Self::run) — `run` already steps the
     /// app, and a second call per frame would double-advance it. This is for headless drivers:
     /// acceptance tests, tools, and offline simulation.
@@ -178,6 +181,9 @@ impl App {
     /// }
     /// ```
     pub fn step_headless(&mut self, dt: f32) {
+        // Nothing draws here, so the previous step's draw commands are dropped before this one
+        // pushes its own. Cleared at the start, not the end, so a driver can still inspect them.
+        Self::discard_frame_draw_queues(&mut self.world);
         self.update(dt);
     }
 
@@ -424,7 +430,10 @@ impl App {
         // Execute systems + profiler instrumentation (iterate exec_order, skip disabled sets)
         {
             let system_count = self.systems.len();
-            let mut timings: Vec<(usize, &'static str, u64)> = Vec::with_capacity(system_count);
+            // Scratch taken out for the loop (which borrows `self` mutably) and put back below.
+            let mut timings = std::mem::take(&mut self.timings);
+            timings.clear();
+            timings.reserve(system_count);
             // Take exec_order out of self so the loop body can mutably borrow self (via
             // catch_unwind / systems[i].run) without conflicting with a shared borrow of
             // self.exec_order.  The Vec is put back unchanged after the loop.
@@ -505,11 +514,12 @@ impl App {
                     prof.systems
                         .resize(system_count, crate::resources::SystemProfile::default());
                 }
-                for (i, name, us) in timings {
+                for &(i, name, us) in &timings {
                     prof.record_system(i, name, us);
                 }
                 prof.frame_ms = dt * 1000.0;
             }
+            self.timings = timings;
         }
         // Update camera effects (shake decay, zoom tween, smooth follow), then apply
         // world-bounds clamping so position never scrolls outside Camera::bounds.

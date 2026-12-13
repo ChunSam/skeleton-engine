@@ -313,8 +313,9 @@ impl NetworkClient {
         }
     }
 
-    pub(super) fn poll(&mut self) -> Vec<NetworkEvent> {
-        std::mem::take(&mut *self.buffer.borrow_mut())
+    /// Moves every received event to the end of `out`, keeping both buffers' capacity.
+    pub(super) fn poll_into(&mut self, out: &mut Vec<NetworkEvent>) {
+        super::move_events(&mut self.buffer.borrow_mut(), out);
     }
 }
 

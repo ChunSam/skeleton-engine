@@ -178,7 +178,7 @@ pub(crate) fn resolve_effect(
 
 /// Apply resolved effects (mutating world access): spawn burst entities, add [`HitFlash`]es, play
 /// tones. Shared by both binding systems.
-pub(crate) fn apply_pending(world: &mut World, actions: Vec<PendingEffect>) {
+pub(crate) fn apply_pending(world: &mut World, actions: impl IntoIterator<Item = PendingEffect>) {
     for action in actions {
         match action {
             PendingEffect::Flash {

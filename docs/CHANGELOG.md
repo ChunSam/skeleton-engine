@@ -4,6 +4,35 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.170.0
+
+### Per-frame allocations measured and removed; bounded A*; batched tile erase
+
+Eight "(UNMEASURED)" backlog rows, each measured in `tests/per_frame_alloc.rs` (steady-state frame,
+with a positive control) or a unit test before it was touched:
+
+- **Profiling:** 40 named systems cost 41 allocations / 1,632 B a frame (timing `Vec` + name
+  strings) → 0.
+- **Network `poll`:** 1 allocation / 256 B on a frame with 8 events → 0 (native drains into a
+  reused buffer; wasm moves its queue with `append`, keeping capacity).
+- **`zone_effect`:** 131 allocations / 9,686 B on a `Stayed` frame with a 64-entry table → 0
+  (a frame that actually applies a flash still re-adds `HitFlash`: 1 / 44 B).
+- **Trigger zones:** 10 zones × 5 occupants, steady: 38 / 2,832 B (single-cell) and 68 / 4,312 B
+  (multi-cell) → 0; occupants leaving and returning: 48 / 3,232 B and 78 / 4,712 B → 0. `contains`
+  is still O(n²) per zone (200 in one zone: 27 µs for the system).
+- **Hierarchy:** despawned parents left their keys in the child map forever; empty entries are
+  now dropped, only when the map has stale keys.
+- **`step_headless`** never drained the frame draw queues, so 5 steps left 5 frames of commands;
+  the queues are now emptied at the **start** of each step (commands pushed before the call are
+  dropped too), so a driver can still read the last step's.
+- **Tile erase** rebuilt rapier's query pipeline once per erased cell: 400 cells on a 100×100 map
+  took 267 ms, now 1.5 ms (2,000 cells: 1.24 s → 1.6 ms) — one refresh per batch, like additions.
+- **A\***: new `find_path_bounded` / `find_path_diagonal_bounded` stop after a given number of
+  distinct expanded nodes (start included) and return `None`; an unreachable but walkable goal on
+  256×256 used to flood the whole region (12 ms, 26 ms diagonal). `find_path` is unchanged.
+
+Timings are release-build, one machine.
+
 ## 0.169.0
 
 ### Pause-aware particles, editor copies that cannot lose data, and the last group-1 leftovers

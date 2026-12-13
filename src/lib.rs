@@ -173,7 +173,10 @@ pub use particle::{
     EmitShape, Particle, ParticleBurst, ParticleConfigError, ParticleConfigRegistry,
     ParticleConfigSet, ParticleEmitter, ParticleSystem, DEFAULT_MAX_PER_FRAME,
 };
-pub use pathfinding::{find_path, find_path_diagonal, PathGrid, MAX_PATH_GRID_CELLS};
+pub use pathfinding::{
+    find_path, find_path_bounded, find_path_diagonal, find_path_diagonal_bounded, PathGrid,
+    MAX_PATH_GRID_CELLS,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use physics::{
     despawn_with_body, release_physics, sync_tilemap_entity_colliders, BodyHandle,
