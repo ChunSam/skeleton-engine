@@ -319,7 +319,9 @@ It also asked for a true part-way-write test, which was added.
 
 ⚠️ **Not verified:** the wasm changes only compile here, and no GPU or browser run exercised the
 re-upload paths. Hot-reload failure filtering is covered as a pure function, not through a live
-watcher. The backlog rows below are untouched.
+watcher. The backlog rows below closed in v0.167.0, bar the image
+path-alias row added then. Also left: a `u64` above `i64::MAX` cannot migrate, and the editor's
+duplicate / paste / undo-of-delete still omit a component that fails to serialize.
 
 **Fix now — wrong behaviour (11)**
 
@@ -337,16 +339,17 @@ watcher. The backlog rows below are untouched.
 | **On wasm, two `AssetServer`s share one completion queue.** Whichever polls first drains the other's results, leaving the other's handle `Loading` forever. Native channels are per-server — cfg drift. | `src/asset/async_loading.rs:98` | Browser job with two servers |
 | **`RonRegistry::insert` keeps the old file binding.** `load("config", path)` then `insert("config", v)`: editing the old file overwrites `v`. | `src/ron_registry.rs:65` | Unit test: load → insert → reload |
 
-**Backlog (6)**
+**Backlog (7) — six closed in v0.167.0; open: image path aliases**
 
 | Item | Where | What settles it |
 |---|---|---|
-| *(re-read)* **An unknown envelope format is read as legacy format 0.** The `(_, value)` arm accepts an authenticated `format: 2` envelope instead of rejecting it. | `src/save.rs:609` | Unit test requiring an unsupported-format error |
-| **Enum-bearing saves cannot migrate**, even through a no-op schema step — the payload always hops through `ron::Value`. Known limitation; the existing test asserts the error. | `src/save.rs:604` | Unit test upgrading an enum-bearing save |
-| **No durability sync.** Neither the staged file nor its directory is `fsync`ed, so power loss after a successful return can lose the save. Not reproduced. | `src/save.rs:151` | Fault-injection / crash testing; an ordinary round-trip cannot judge it |
-| **Native async-loaded images never get a watcher**, so they stay stale after edits. | `src/asset/async_loading.rs:89` | Unit test with a real watcher and a wall-clock deadline |
-| **One file registered under two names reloads only one of them**; a dirty data-table alias can also block the clean one. | `src/data_table.rs:348`, `src/ron_registry.rs:105` | Unit test: both clean aliases update, dirty values kept |
-| **A component serializer error becomes silent omission**, so a scene save succeeds while deleting that component's persisted data. | `src/serde_registry.rs:125` | Unit test with a fallible serializer: save must fail without data loss |
+| ~~*(re-read)* **An unknown envelope format is read as legacy format 0.** The `(_, value)` arm accepts an authenticated `format: 2` envelope instead of rejecting it.~~ **DONE v0.167.0** — an unknown format returns `SaveError::Unsupported`. Test `versioned_unknown_envelope_format_returns_unsupported` | `src/save.rs:609` | Unit test requiring an unsupported-format error |
+| ~~**Enum-bearing saves cannot migrate**, even through a no-op schema step — the payload always hops through `ron::Value`. Known limitation; the existing test asserts the error.~~ **DONE v0.167.0** — variants travel through the steps as `$variant:<Name>` marker maps (`src/save/migrate_value.rs`). Separate limit found, not fixed: a `u64` above `i64::MAX` still fails to migrate (`ron::Value` reads it as a float). Test `versioned_enum_save_migrates_through_the_steps` | `src/save.rs:604` | Unit test upgrading an enum-bearing save |
+| ~~**No durability sync.** Neither the staged file nor its directory is `fsync`ed, so power loss after a successful return can lose the save. Not reproduced.~~ **DONE v0.167.0** — the row was half wrong: the staged file was already `sync_all`ed; the parent directory is now synced after the rename (except on Windows; failures are logged, not returned). Power-loss behaviour not verified. Test: existing round-trip tests only | `src/save.rs:151` | Fault-injection / crash testing; an ordinary round-trip cannot judge it |
+| ~~**Native async-loaded images never get a watcher**, so they stay stale after edits.~~ **DONE v0.167.0** — watched on completion, like a synchronous load. Test `an_async_loaded_image_hot_reloads_after_an_edit` | `src/asset/async_loading.rs:89` | Unit test with a real watcher and a wall-clock deadline |
+| ~~**One file registered under two names reloads only one of them**; a dirty data-table alias can also block the clean one.~~ **DONE v0.167.0** — both registries reload every name on the file; a dirty table keeps its edits without blocking the others. Test `reload_path_updates_every_clean_alias, reload_path_updates_every_name_bound_to_the_file` | `src/data_table.rs:348`, `src/ron_registry.rs:105` | Unit test: both clean aliases update, dirty values kept |
+| ~~**A component serializer error becomes silent omission**, so a scene save succeeds while deleting that component's persisted data.~~ **DONE v0.167.0** — scene and prefab saves fail and leave the file as it was (`try_serialize_entity`). Duplicate, paste and undo-of-delete still use the omitting `serialize_entity`. Test `a_component_that_fails_to_serialize_fails_the_save` | `src/serde_registry.rs:125` | Unit test with a fallible serializer: save must fail without data loss |
+| **Several logical paths to one image file overwrite each other's watch mapping.** The resolved→logical map holds one logical key per file, so only that handle reloads after an edit. Predates v0.167.0 (synchronous loads too). | `src/asset/image_loading.rs:117-122` | Unit test: load a file that exists only under the asset root as `hero.png` and `./hero.png` → edit → both handles update |
 
 No efficiency claims were made.
 

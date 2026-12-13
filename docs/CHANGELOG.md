@@ -4,6 +4,28 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.167.0
+
+### Saves and assets: the group-1 review backlog
+
+- **Enum-carrying saves migrate.** `SaveMigrator` steps run on a `ron::Value`, which has no enum
+  variants, so a save that needed migrating and held an enum failed with a RON error. Variants now
+  travel through the steps as one-entry maps keyed `"$variant:<Name>"` and are restored on load;
+  saves without enums see exactly the values they saw before. Variants named like RON keywords
+  (`None`, `Some(x)`, `true`, `false`, `NaN`, `inf`) appear as the matching `Value` instead and are
+  restored by the target type — see `SaveMigrator` § Enum values. The intermediate parse allows
+  twice ron's default nesting depth, since each enum adds a level.
+- **An unknown envelope `format` is `SaveError::Unsupported`**, not misread as a pre-0.116 tree.
+- **`write_atomic` syncs the parent directory** after the rename (not on Windows or wasm), so the
+  rename itself survives a power loss; a failed sync is logged, not returned. Not crash-tested.
+- **Native async-loaded images are hot-reload watched**, like synchronous loads.
+- **One file registered under several names reloads every clean name** in `DataTable` and
+  `RonRegistry`; a dirty name keeps its edits and no longer blocks the others.
+- **A component that fails to serialize fails the save.** New
+  `SerdeComponentRegistry::try_serialize_entity` returns an error naming it; the editor's scene and
+  prefab saves use it, so the file on disk is left untouched instead of silently losing that
+  component. `serialize_entity` keeps its old omit-and-warn behaviour.
+
 ## 0.166.0
 
 ### Color: one colour space — sRGB as authored, on every pass

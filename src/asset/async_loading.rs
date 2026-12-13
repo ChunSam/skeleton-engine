@@ -91,6 +91,8 @@ impl AssetServer {
             let asset = result.asset;
             self.images.insert(result.id, asset.clone());
             self.image_load_states.insert(result.id, result.state);
+            // Watched like a synchronous load, or edits never reach a background-loaded image.
+            self.watch_if_loaded(result.id, &result.path.as_str().into());
             completed.push((result.path, asset));
         }
 

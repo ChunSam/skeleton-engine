@@ -46,7 +46,16 @@ pub(in crate::app) fn entity_to_def(
         .resource::<crate::prefab::SerdeComponentRegistry>()
         .map(|r| r.serialize_entity(world, entity))
         .unwrap_or_default();
-    Some(crate::prefab::EntityDef {
+    Some(def_with_components(world, entity, components))
+}
+
+/// [`entity_to_def`] for a live entity whose serde components are already serialized.
+fn def_with_components(
+    world: &World,
+    entity: Entity,
+    components: std::collections::HashMap<String, ron::Value>,
+) -> crate::prefab::EntityDef {
+    crate::prefab::EntityDef {
         tag: world.get::<crate::prefab::Tag>(entity).map(|t| t.0.clone()),
         transform: world.get::<crate::components::Transform>(entity).cloned(),
         sprite: world.get::<crate::components::Sprite>(entity).cloned(),
@@ -57,7 +66,7 @@ pub(in crate::app) fn entity_to_def(
             .get::<crate::hierarchy::Parent>(entity)
             .and_then(|p| world.get::<crate::prefab::Tag>(p.0).map(|t| t.0.clone())),
         components,
-    })
+    }
 }
 
 impl App {
@@ -97,24 +106,37 @@ impl App {
     /// the outcome as an action toast (success/error), matching the scene-save feedback.
     pub(in crate::app) fn save_selected_as_prefab(&mut self, sel: Entity, path: &str) {
         use crate::app::editor::state::ToastKind;
-        let (status, kind) = match entity_to_def(&self.world, sel) {
-            Some(def) => {
-                let prefab = crate::prefab::Prefab { def };
-                match prefab.save(std::path::Path::new(path)) {
-                    Ok(()) => (
-                        format!("{} → {path}", tr("Saved prefab", "프리팹 저장됨")),
-                        ToastKind::Success,
-                    ),
-                    Err(e) => (
-                        format!("{}: {e}", tr("Save failed", "저장 실패")),
-                        ToastKind::Error,
-                    ),
-                }
-            }
-            None => (
+        // Serialized once, and that result is what gets written: `entity_to_def` would leave
+        // out a component that fails to serialize, deleting it from the file.
+        let components = self
+            .world
+            .resource::<crate::prefab::SerdeComponentRegistry>()
+            .map(|r| r.try_serialize_entity(&self.world, sel))
+            .unwrap_or_else(|| Ok(Default::default()));
+        let (status, kind) = if !self.world.is_alive(sel) {
+            (
                 tr("No entity to save", "저장할 엔티티 없음").to_string(),
                 ToastKind::Error,
-            ),
+            )
+        } else {
+            let saved = components.and_then(|components| {
+                let prefab = crate::prefab::Prefab {
+                    def: def_with_components(&self.world, sel, components),
+                };
+                prefab
+                    .save(std::path::Path::new(path))
+                    .map_err(|e| e.to_string())
+            });
+            match saved {
+                Ok(()) => (
+                    format!("{} → {path}", tr("Saved prefab", "프리팹 저장됨")),
+                    ToastKind::Success,
+                ),
+                Err(e) => (
+                    format!("{}: {e}", tr("Save failed", "저장 실패")),
+                    ToastKind::Error,
+                ),
+            }
         };
         self.push_editor_toast(status.clone(), kind);
         self.editor.prefab_status = Some(status);

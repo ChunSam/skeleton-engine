@@ -375,26 +375,321 @@ fn versioned_enum_struct_variant_roundtrips_at_current_version() {
     fs::remove_dir_all(&dir).ok();
 }
 
-/// The documented EW-006 constraint: an enum-carrying payload that still needs MIGRATING passes
-/// through the `ron::Value` the steps operate on, so it fails with a RON error (instead of
-/// silently corrupting) — enums survive only the no-migration path.
+/// An enum-carrying payload that needs migrating goes through the steps and comes back equal
+/// (it used to fail with a RON error).
 #[test]
-fn versioned_enum_needing_migration_errors_instead_of_corrupting() {
+fn versioned_enum_save_migrates_through_the_steps() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum Item {
+        Empty,
+        Coin(u32),
+        Pair(u32, i32),
+        Named {
+            label: String,
+            inner: Option<MarketStatus>,
+        },
+        Nested(Box<Item>),
+        Nothing(),
+    }
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Bag {
+        level: u32,
+        items: Vec<Item>,
+        by_kind: std::collections::BTreeMap<MarketStatusKey, f32>,
+        maybe: Option<Item>,
+        none: Option<Item>,
+        unit: (),
+        big: u64,
+        letter: char,
+    }
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    enum MarketStatusKey {
+        Open,
+        Stall(u8),
+    }
+
     let dir = unique_test_dir();
     let path = dir.join("enum_migrated.save");
-
-    let migrator = make_v1_to_v2_migrator(); // current = 2
-    let original = MarketSave {
-        day: 1,
-        markets: vec![(1, MarketStatus::Closed { reopen_day: 3 })],
+    let original = Bag {
+        level: 3,
+        items: vec![
+            Item::Empty,
+            Item::Coin(5),
+            Item::Pair(1, -2),
+            Item::Named {
+                label: "Fake(x: \"Open\") {'}".into(),
+                inner: Some(MarketStatus::Closed { reopen_day: 3 }),
+            },
+            Item::Nested(Box::new(Item::Nested(Box::new(Item::Empty)))),
+            Item::Nothing(),
+        ],
+        by_kind: [
+            (MarketStatusKey::Open, -1.5),
+            (MarketStatusKey::Stall(2), 0.0),
+        ]
+        .into(),
+        maybe: Some(Item::Coin(9)),
+        none: None,
+        unit: (),
+        big: 1 << 40,
+        letter: '\'',
     };
 
-    // Tagged one version behind → the 1→2 step runs at load, forcing the Value hop.
-    save_versioned(&path, 1, &original).unwrap();
-    let result: Result<MarketSave, SaveError> = load_migrated(&path, &migrator);
-    assert!(matches!(result, Err(SaveError::Ron(_))), "got {result:?}");
-
+    save_versioned(&path, 0, &original).unwrap();
+    // A no-op step followed by one that really edits the tree.
+    let migrator = SaveMigrator::new().step(0, |v| v).step(1, |mut v| {
+        if let ron::Value::Map(ref mut m) = v {
+            m.insert(
+                ron::Value::String("level".into()),
+                ron::Value::Number(ron::value::Number::new(4i64)),
+            );
+        }
+        v
+    });
+    let loaded: Result<Bag, SaveError> = load_migrated(&path, &migrator);
     fs::remove_dir_all(&dir).ok();
+
+    let loaded = loaded.expect("an enum-bearing save must migrate");
+    assert_eq!(
+        loaded,
+        Bag {
+            level: 4,
+            ..original
+        }
+    );
+}
+
+/// Variants named like RON keywords survive migration, and ordinary `Option`s, bools and
+/// non-finite floats beside them are read as before.
+#[test]
+fn versioned_keyword_named_variants_migrate() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[allow(non_camel_case_types)]
+    enum Odd {
+        Some,
+        None(u32),
+        NaN,
+        inf,
+        #[serde(rename = "true")]
+        Yes,
+        #[serde(rename = "false")]
+        No(u8),
+    }
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum Std {
+        None,
+        Some(u32),
+    }
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum Wide {
+        Some(u32, u32),
+        None,
+    }
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum Fields {
+        Some { a: u32 },
+    }
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Save {
+        odd: Vec<Odd>,
+        std: Vec<Std>,
+        maybe_std: Vec<Option<Std>>,
+        wide: Vec<Wide>,
+        fields: Fields,
+        options: Vec<Option<u32>>,
+        flags: Vec<bool>,
+        floats: Vec<f32>,
+        nan: f32,
+    }
+
+    let dir = unique_test_dir();
+    let path = dir.join("keywords.save");
+    let original = Save {
+        odd: vec![
+            Odd::Some,
+            Odd::None(7),
+            Odd::NaN,
+            Odd::inf,
+            Odd::Yes,
+            Odd::No(2),
+        ],
+        std: vec![Std::None, Std::Some(4)],
+        maybe_std: vec![None, Some(Std::None), Some(Std::Some(1))],
+        wide: vec![Wide::Some(1, 2), Wide::None],
+        fields: Fields::Some { a: 3 },
+        options: vec![None, Some(5)],
+        flags: vec![true, false],
+        floats: vec![f32::INFINITY, f32::NEG_INFINITY, 1.5],
+        nan: f32::NAN,
+    };
+    save_versioned(&path, 0, &original).unwrap();
+    let migrator = SaveMigrator::new().step(0, |v| v);
+    let loaded: Result<Save, SaveError> = load_migrated(&path, &migrator);
+    fs::remove_dir_all(&dir).ok();
+
+    let loaded = loaded.expect("keyword-named variants");
+    assert!(loaded.nan.is_nan(), "got {}", loaded.nan);
+    // NaN never equals itself; compare the rest.
+    assert_eq!(
+        Save { nan: 0.0, ..loaded },
+        Save {
+            nan: 0.0,
+            ..original
+        }
+    );
+}
+
+/// Pins the shapes the `SaveMigrator` docs promise a step: marker maps, and plain values for the
+/// variants named like RON keywords.
+#[test]
+fn versioned_step_sees_the_documented_enum_shapes() {
+    #[derive(Serialize)]
+    #[allow(non_camel_case_types)]
+    enum Shape {
+        Unit,
+        Coin(u32),
+        Named {
+            a: u32,
+        },
+        None,
+        Some(u32),
+        #[serde(rename = "true")]
+        Yes,
+        #[serde(rename = "false")]
+        No,
+        NaN,
+        inf,
+    }
+
+    let dir = unique_test_dir();
+    let path = dir.join("shapes.save");
+    let data = vec![
+        Shape::Unit,
+        Shape::Coin(5),
+        Shape::Named { a: 1 },
+        Shape::None,
+        Shape::Some(2),
+        Shape::Yes,
+        Shape::No,
+        Shape::NaN,
+        Shape::inf,
+    ];
+    save_versioned(&path, 0, &data).unwrap();
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let capture = seen.clone();
+    let migrator = SaveMigrator::new().step(0, move |v| {
+        *capture.lock().unwrap() = Some(v.clone());
+        v
+    });
+    // Only what the step was handed matters here.
+    let _: Result<ron::Value, SaveError> = load_migrated(&path, &migrator);
+    fs::remove_dir_all(&dir).ok();
+
+    let expected: ron::Value = ron::from_str(
+        r#"[{"$variant:Unit":()}, {"$variant:Coin":(5)}, {"$variant:Named":(a:1)},
+            None, Some(2), true, false, NaN, inf]"#,
+    )
+    .unwrap();
+    assert_eq!(seen.lock().unwrap().take(), Some(expected));
+}
+
+/// A map visitor that stops early is an error, as it is for `ron::Value` itself.
+#[test]
+fn versioned_migration_rejects_a_partly_read_map() {
+    #[derive(Debug)]
+    struct FirstOnly;
+    impl<'de> Deserialize<'de> for FirstOnly {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = FirstOnly;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a map")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<FirstOnly, A::Error> {
+                    map.next_entry::<String, u32>()?;
+                    Ok(FirstOnly)
+                }
+            }
+            d.deserialize_map(V)
+        }
+    }
+
+    let dir = unique_test_dir();
+    let path = dir.join("partial.save");
+    let data: std::collections::BTreeMap<&str, u32> = [("a", 1), ("b", 2)].into();
+    save_versioned(&path, 0, &data).unwrap();
+    let result: Result<FirstOnly, SaveError> =
+        load_migrated(&path, &SaveMigrator::new().step(0, |v| v));
+    fs::remove_dir_all(&dir).ok();
+
+    assert!(matches!(result, Err(SaveError::Ron(_))), "got {result:?}");
+}
+
+/// The marker maps add nesting, which must not push a save that loads directly over the RON
+/// recursion limit on the migration path.
+#[test]
+fn versioned_deeply_nested_enum_migrates() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum Item {
+        Empty,
+        Nested(Box<Item>),
+    }
+    let mut original = Item::Empty;
+    for _ in 0..40 {
+        original = Item::Nested(Box::new(original));
+    }
+
+    let dir = unique_test_dir();
+    let path = dir.join("nested.save");
+    save_versioned(&path, 0, &original).unwrap();
+    let direct: Result<Item, SaveError> = load_migrated(&path, &SaveMigrator::new());
+    let migrated: Result<Item, SaveError> =
+        load_migrated(&path, &SaveMigrator::new().step(0, |v| v));
+    fs::remove_dir_all(&dir).ok();
+
+    assert_eq!(direct.expect("direct load"), original);
+    assert_eq!(migrated.expect("migrated load"), original);
+}
+
+/// An envelope tagged with a format this build does not know must be refused, not read as the
+/// legacy tree format.
+#[test]
+fn versioned_unknown_envelope_format_returns_unsupported() {
+    let dir = unique_test_dir();
+    let path = dir.join("format2.save");
+
+    #[derive(Serialize)]
+    struct FutureEnvelope {
+        version: u32,
+        format: u32,
+        data: PlayerSaveV2,
+    }
+    let migrator = make_v1_to_v2_migrator();
+    save(
+        &path,
+        &FutureEnvelope {
+            version: 2,
+            format: 2,
+            data: PlayerSaveV2 {
+                level: 1,
+                score: 2,
+                coins: 3,
+            },
+        },
+    )
+    .unwrap();
+    let result: Result<PlayerSaveV2, SaveError> = load_migrated(&path, &migrator);
+    fs::remove_dir_all(&dir).ok();
+
+    assert!(
+        matches!(result, Err(SaveError::Unsupported)),
+        "got {result:?}"
+    );
 }
 
 /// Back-compat: a legacy (pre-0.116) envelope — payload stored as a `ron::Value` tree with no

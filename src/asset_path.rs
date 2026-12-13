@@ -297,6 +297,14 @@ pub fn resolve(path: impl AsRef<Path>) -> PathBuf {
     resolve_in(&candidate_roots(), path.as_ref(), pinned)
 }
 
+/// The file a path spelling stands for: resolved and canonicalized, or the resolved spelling when
+/// there is no such file. Two spellings of one file compare equal.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn file_identity(path: &str) -> PathBuf {
+    let resolved = resolve(path);
+    resolved.canonicalize().unwrap_or(resolved)
+}
+
 /// wasm has no filesystem — asset paths are URLs fetched by the host — so resolution is identity.
 #[cfg(target_arch = "wasm32")]
 pub fn resolve(path: impl AsRef<Path>) -> PathBuf {

@@ -98,27 +98,28 @@ impl<V: RonLoadable> RonRegistry<V> {
         Ok(())
     }
 
-    /// Re-read the file whose registered source path matches `path`.
+    /// Re-read the file behind every name whose registered source path matches `path`.
     ///
     /// No-op if nothing is registered for that path; a read/parse failure is logged under the
-    /// `what` subsystem tag and leaves the existing value untouched. `path` is canonicalized
-    /// before matching, so both the canonical path poll_reloads reports and a raw path resolve.
+    /// `what` subsystem tag and leaves the existing value untouched. Both sides are compared as
+    /// the files they resolve to, so the canonical path poll_reloads reports, a raw path, and two
+    /// spellings of one file all match.
     pub fn reload_path(&mut self, path: &str, what: &str) {
-        let key = crate::asset::asset_key(path).to_string();
-        let Some(name) = self
+        let target = crate::asset_path::file_identity(path);
+        let names: Vec<String> = self
             .paths
             .iter()
-            .find(|(_, p)| p.as_str() == key.as_str())
+            .filter(|(_, p)| crate::asset_path::file_identity(p) == target)
             .map(|(n, _)| n.clone())
-        else {
-            return;
-        };
-        match V::load_ron(path) {
-            Ok(value) => {
-                self.items.insert(name, value);
-            }
-            Err(e) => {
-                log::warn!("{what}: hot-reload failed for {path}: {e}");
+            .collect();
+        for name in names {
+            match V::load_ron(path) {
+                Ok(value) => {
+                    self.items.insert(name, value);
+                }
+                Err(e) => {
+                    log::warn!("{what}: hot-reload failed for {path}: {e}");
+                }
             }
         }
     }
@@ -200,5 +201,32 @@ mod tests {
             "reload must match the canonical path poll_reloads reports"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn reload_path_updates_every_name_bound_to_the_file() {
+        struct V(String);
+        impl RonLoadable for V {
+            type Err = std::io::Error;
+            fn load_ron(path: &str) -> Result<Self, Self::Err> {
+                Ok(V(std::fs::read_to_string(path)?))
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("ron_reg_alias_{}.txt", std::process::id()));
+        let p = path.to_string_lossy().to_string();
+        std::fs::write(&path, "one").unwrap();
+        let mut reg: RonRegistry<V> = RonRegistry::default();
+        for name in ["a", "b", "c", "d"] {
+            reg.load(name, &p).unwrap();
+        }
+        std::fs::write(&path, "two").unwrap();
+        reg.reload_path(&p, "test");
+        let _ = std::fs::remove_file(&path);
+
+        for name in ["a", "b", "c", "d"] {
+            assert_eq!(reg.get(name).unwrap().0, "two", "{name} is stale");
+        }
     }
 }
