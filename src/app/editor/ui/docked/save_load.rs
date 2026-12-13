@@ -347,6 +347,224 @@ mod tests {
         }
     }
 
+    /// Copy, duplicate and delete must refuse — and say so — rather than go on without a
+    /// component that cannot be serialized.
+    #[test]
+    fn a_component_that_fails_to_serialize_blocks_copy_duplicate_and_delete() {
+        let mut app = App::new();
+        app.register_serde_component::<Unsaveable>("Unsaveable", None);
+        let parent = app.world.spawn();
+        app.world.add_component(parent, Tag("parent".into()));
+        let child = app.world.spawn();
+        app.world.add_component(child, Tag("child".into()));
+        app.world.add_component(child, Unsaveable);
+        crate::hierarchy::reparent(&mut app.world, child, Some(parent));
+        let fine = app.world.spawn();
+        app.world.add_component(fine, Tag("fine".into()));
+
+        let errors = |app: &App| {
+            app.editor
+                .toasts
+                .iter()
+                .filter(|t| t.message.contains("Unsaveable"))
+                .count()
+        };
+
+        app.editor.selected_entities = vec![fine];
+        app.editor_copy_selection();
+        app.editor.selected_entities = vec![fine, child];
+        app.editor_copy_selection();
+        let clipboard: Vec<_> = app
+            .editor
+            .copy_clipboard
+            .iter()
+            .map(|d| d.tag.clone())
+            .collect();
+        assert_eq!(clipboard, vec![Some("fine".to_string())], "copy went ahead");
+        assert_eq!(errors(&app), 1);
+
+        app.editor_duplicate_selection();
+        assert_eq!(app.world.query::<Tag>().count(), 3, "duplicate went ahead");
+        assert_eq!(errors(&app), 2);
+
+        // Selecting the parent must be refused too: the child goes with it.
+        app.editor.selected_entities = vec![fine, parent];
+        app.editor_delete_selection();
+        assert!(
+            [parent, child, fine].iter().all(|&e| app.world.is_alive(e)),
+            "delete went ahead"
+        );
+        assert_eq!(app.editor.selected_entities, vec![fine, parent]);
+        assert_eq!(
+            app.editor.cmd_history.undo_len(),
+            0,
+            "something was recorded"
+        );
+        assert_eq!(errors(&app), 3);
+    }
+
+    /// Serializes until call number `fail_at` (counted on this instance); `0` never fails.
+    #[derive(Clone, Default, serde::Deserialize)]
+    #[serde(default)]
+    struct FailsFrom {
+        #[serde(skip)]
+        calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        #[serde(skip)]
+        fail_at: u32,
+    }
+    impl serde::Serialize for FailsFrom {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let call = 1 + self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.fail_at != 0 && call >= self.fail_at {
+                return Err(serde::ser::Error::custom("cannot serialize"));
+            }
+            use serde::ser::SerializeStruct;
+            s.serialize_struct("FailsFrom", 0)?.end()
+        }
+    }
+
+    fn two_entities(app: &mut App) -> [Entity; 2] {
+        ["a", "b"].map(|name| {
+            let e = app.world.spawn();
+            app.world.add_component(e, Tag(name.into()));
+            e
+        })
+    }
+
+    /// A delete serializes each entity once, so it cannot fail half way through.
+    #[test]
+    fn a_multi_delete_serializes_once_and_is_all_or_nothing() {
+        let mut app = App::new();
+        app.register_serde_component::<FailsFrom>("FailsFrom", None);
+        let [a, b] = two_entities(&mut app);
+        app.world.add_component(
+            b,
+            FailsFrom {
+                fail_at: 2,
+                ..Default::default()
+            },
+        );
+        app.editor.selected_entities = vec![a, b];
+        app.editor_delete_selection();
+        assert!(
+            !app.world.is_alive(a) && !app.world.is_alive(b),
+            "partial delete: a alive {}, b alive {}",
+            app.world.is_alive(a),
+            app.world.is_alive(b)
+        );
+
+        // One entity failing cancels the whole delete, with only that toast.
+        let [a, b] = two_entities(&mut app);
+        app.world.add_component(
+            b,
+            FailsFrom {
+                fail_at: 1,
+                ..Default::default()
+            },
+        );
+        app.editor.toasts.clear();
+        let undo = app.editor.cmd_history.undo_len();
+        app.editor.selected_entities = vec![a, b];
+        app.editor_delete_selection();
+        assert!(app.world.is_alive(a) && app.world.is_alive(b));
+        assert_eq!(app.editor.cmd_history.undo_len(), undo);
+        assert_eq!(app.editor.toasts.len(), 1);
+    }
+
+    /// A duplicate whose redo def cannot be captured is taken back.
+    #[test]
+    fn a_duplicate_that_cannot_be_recorded_is_cancelled() {
+        fn poisoned(world: &mut crate::ecs::World, e: Entity) {
+            // Only the deserialized copy goes through here.
+            if let Some(c) = world.get_mut::<FailsFrom>(e) {
+                c.fail_at = 1;
+            }
+        }
+        let mut app = App::new();
+        app.register_serde_component::<FailsFrom>("FailsFrom", Some(Box::new(poisoned)));
+        let [a, b] = two_entities(&mut app);
+        app.world.add_component(b, FailsFrom::default());
+        app.editor.selected_entities = vec![a, b];
+        app.editor_duplicate_selection();
+        assert_eq!(app.world.query::<Tag>().count(), 2, "a clone was left");
+        assert_eq!(app.editor.cmd_history.undo_len(), 0);
+        assert_eq!(app.editor.selected_entities, vec![a, b]);
+        assert_eq!(app.editor.toasts.len(), 1);
+    }
+
+    /// Cancelling a duplicate also removes the physics its clone had already built.
+    #[test]
+    fn a_cancelled_duplicate_leaves_no_physics_body() {
+        use crate::physics::{PhysicsBody, PhysicsWorld};
+        fn with_body(world: &mut crate::ecs::World, e: Entity) {
+            if let Some(c) = world.get_mut::<FailsFrom>(e) {
+                c.fail_at = 1;
+            }
+            let (rb, col) = world
+                .resource_mut::<PhysicsWorld>()
+                .unwrap()
+                .add_dynamic_box(glam::Vec2::ZERO, 8.0, 8.0, true);
+            world.add_component(
+                e,
+                PhysicsBody {
+                    rigid_body_handle: rb,
+                    collider_handle: col,
+                },
+            );
+        }
+        let mut app = App::new();
+        app.world
+            .insert_resource(PhysicsWorld::new(glam::Vec2::ZERO));
+        app.register_serde_component::<FailsFrom>("FailsFrom", Some(Box::new(with_body)));
+        let [a, _] = two_entities(&mut app);
+        app.world.add_component(a, FailsFrom::default());
+        app.editor.selected_entities = vec![a];
+        app.editor_duplicate_selection();
+        assert_eq!(app.world.query::<Tag>().count(), 2, "a clone was left");
+        let physics = app.world.resource::<PhysicsWorld>().unwrap();
+        assert_eq!(physics.rigid_body_set.len(), 0, "the clone's body stayed");
+    }
+
+    /// Deleting below a damaged (cyclic) hierarchy still finishes.
+    #[test]
+    fn deleting_below_a_parent_cycle_finishes() {
+        crate::test_util::bounded(
+            module_path!(),
+            "deleting_below_a_parent_cycle_finishes",
+            || {
+                use crate::hierarchy::Parent;
+                let mut app = App::new();
+                let [a, b] = two_entities(&mut app);
+                app.world.add_component(a, Parent(b));
+                app.world.add_component(b, Parent(a));
+                let c = app.world.spawn();
+                app.world.add_component(c, Parent(a));
+                app.editor.selected_entities = vec![c];
+                app.editor_delete_selection();
+                assert!(!app.world.is_alive(c));
+                assert!(app.world.is_alive(a) && app.world.is_alive(b));
+            },
+        );
+    }
+
+    /// Copying a component that cannot be serialized says so and leaves nothing to paste.
+    #[test]
+    fn a_failed_component_copy_empties_the_clipboard_and_toasts() {
+        let mut app = App::new();
+        app.register_serde_component::<FailsFrom>("FailsFrom", None);
+        app.register_serde_component::<Unsaveable>("Unsaveable", None);
+        let [a, _] = two_entities(&mut app);
+        app.world.add_component(a, FailsFrom::default());
+        app.world.add_component(a, Unsaveable);
+        app.copy_component(a, "FailsFrom");
+        assert!(app.editor.component_clipboard.is_some());
+        app.copy_component(a, "Unsaveable");
+        assert!(app.editor.component_clipboard.is_none(), "old value kept");
+        assert_eq!(app.editor.toasts.len(), 1);
+    }
+
     /// A component the registry cannot serialize must fail the scene and prefab saves and leave
     /// the files as they were, not be written out without it.
     #[test]

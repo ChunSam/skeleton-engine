@@ -244,6 +244,11 @@ pub(crate) fn continuous_spawn_count(
     spawn_rate: f32,
     max_per_frame: u32,
 ) -> u32 {
+    // A frozen frame spawns nothing — the arithmetic below would still pay out an infinite
+    // rate, or a backlog left by a rate the game raised while frozen.
+    if dt <= 0.0 {
+        return 0;
+    }
     *timer += dt;
     let interval = 1.0 / spawn_rate;
     let count = if interval > 0.0 && interval.is_finite() {
@@ -427,7 +432,8 @@ impl System for ParticleSystem {
             // ── One-shot burst emission ──────────────────────────────────────────
             // Independent of continuous emission; despawns the emitter entity after
             // firing all particles.
-            if has_burst {
+            // It waits out a frozen frame like continuous emission does.
+            if has_burst && dt > 0.0 {
                 // Lazy texture lookup: clone only when burst actually fires.
                 let texture = world
                     .get::<ParticleEmitter>(emitter_entity)
@@ -525,6 +531,47 @@ mod tests {
                 "frame {frame}: timer {timer}"
             );
         }
+    }
+
+    /// A frozen frame (`TimeScale(0)`) emits nothing, even at an infinite rate or with a backlog.
+    #[test]
+    fn a_zero_dt_frame_spawns_nothing() {
+        for (rate, start) in [(f32::INFINITY, 0.0), (100.0, 0.5)] {
+            let mut timer = start;
+            assert_eq!(
+                continuous_spawn_count(&mut timer, 0.0, rate, 64),
+                0,
+                "{rate}"
+            );
+        }
+    }
+
+    /// A burst waits out a frozen frame, then fires exactly once.
+    #[test]
+    fn a_burst_waits_for_time_to_move() {
+        let mut world = World::new();
+        let e = world.spawn();
+        world.add_component(e, Transform::default());
+        world.add_component(
+            e,
+            ParticleEmitter {
+                emit: false,
+                lifetime: 10.0,
+                ..Default::default()
+            },
+        );
+        world.add_component(e, ParticleBurst { remaining: 5 });
+        let count = |w: &World| w.query::<Particle>().count();
+
+        ParticleSystem.run(&mut world, 0.0);
+        assert_eq!(count(&world), 0, "fired while frozen");
+        assert!(world.is_alive(e), "emitter dropped while frozen");
+
+        ParticleSystem.run(&mut world, 1.0 / 60.0);
+        assert_eq!(count(&world), 5);
+        assert!(!world.is_alive(e));
+        ParticleSystem.run(&mut world, 1.0 / 60.0);
+        assert_eq!(count(&world), 5, "fired twice");
     }
 
     /// A NaN lifetime must still expire (`age >= NaN` is false) instead of living forever

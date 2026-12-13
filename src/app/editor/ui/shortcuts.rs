@@ -1,7 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::*;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::app::editor::entity_to_def;
+use crate::app::editor::prefab::{subtree_to_defs, try_entity_to_def};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::app::editor::state::ToastKind;
 #[cfg(not(target_arch = "wasm32"))]
@@ -65,11 +65,7 @@ impl App {
         }
         // Ctrl+C: copy selected entities to the EntityDef clipboard.
         if keys.copy && !self.editor.selected_entities.is_empty() {
-            let to_copy: Vec<Entity> = self.editor.selected_entities.clone();
-            self.editor.copy_clipboard = to_copy
-                .iter()
-                .filter_map(|&e| entity_to_def(&self.world, e))
-                .collect();
+            self.editor_copy_selection();
         }
         // Ctrl+V: paste entities from clipboard (20 px offset).
         if keys.paste && !self.editor.copy_clipboard.is_empty() {
@@ -123,6 +119,27 @@ impl App {
         }
     }
 
+    /// Capture the selected entities into the `EntityDef` clipboard. Backs Ctrl+C.
+    /// If any of them holds a component that cannot be serialized, the clipboard is left as it
+    /// was and a toast says why.
+    pub(in crate::app) fn editor_copy_selection(&mut self) {
+        let defs: Result<Vec<_>, String> = self
+            .editor
+            .selected_entities
+            .iter()
+            .filter_map(|&e| try_entity_to_def(&self.world, e).transpose())
+            .collect();
+        match defs {
+            Ok(defs) => self.editor.copy_clipboard = defs,
+            Err(e) => self.editor_refuse(tr("Copy failed", "복사 실패"), &e),
+        }
+    }
+
+    /// Toasts why an operation that would have lost a component was not carried out.
+    fn editor_refuse(&mut self, what: &str, error: &str) {
+        self.push_editor_toast(format!("{what}: {error}"), ToastKind::Error);
+    }
+
     /// Paste the EntityDef clipboard (each entity offset +20 px, recorded for undo, then selected).
     /// `pub(in crate::app)` so a test can paste without driving egui; Ctrl+V is the only caller.
     ///
@@ -160,23 +177,23 @@ impl App {
     }
 
     /// Copies onto `dst` what `World::clone_entity` cannot take from `src`: the components only
-    /// the serde registry knows, and the parent link.
+    /// the serde registry knows (`components`, serialized from `src`), and the parent link.
     ///
     /// The two registries overlap but neither contains the other — see
     /// [`editor_duplicate_selection`](Self::editor_duplicate_selection). Deserializing on top of a
     /// clone is safe because the registry's apply is `add_component`, which replaces.
     #[cfg(not(target_arch = "wasm32"))]
-    fn editor_copy_extras(&mut self, src: Entity, dst: Entity) {
-        let components = self
-            .world
-            .resource::<crate::prefab::SerdeComponentRegistry>()
-            .map(|r| r.serialize_entity(&self.world, src))
-            .unwrap_or_default();
+    fn editor_copy_extras(
+        &mut self,
+        src: Entity,
+        dst: Entity,
+        components: &std::collections::HashMap<String, ron::Value>,
+    ) {
         if !components.is_empty() {
             self.world
                 .with_resource_mut::<crate::prefab::SerdeComponentRegistry, _>(
                     |registry, world| {
-                        registry.deserialize_into(world, dst, &components);
+                        registry.deserialize_into(world, dst, components);
                     },
                 );
         }
@@ -215,21 +232,11 @@ impl App {
     /// Delete every entity in the current editor selection (multi-select aware), recording each for
     /// undo, then clear the selection. Backs the Delete / Backspace shortcut.
     pub(in crate::app) fn editor_delete_selection(&mut self) {
-        let mut deleted = 0u32;
-        for e in self.editor_effective_selection() {
-            if !self.world.is_alive(e) {
-                continue;
-            }
-            let defs = crate::app::editor::prefab::subtree_to_defs(&self.world, e);
-            deleted += defs.len() as u32;
-            self.editor.cmd_history.push(EditorCmd::DeleteEntity {
-                entities: None,
-                defs,
-            });
-            // The subtree goes too, which is why the `is_alive` skip above matters: selecting a
-            // parent and its child deletes the child once, not twice.
-            self.editor_despawn_subtree(e);
-        }
+        let targets = self.editor_effective_selection();
+        // Dead-only selections are cleared too; a refused delete keeps the selection.
+        let Some(deleted) = self.editor_delete_entities(&targets) else {
+            return;
+        };
         self.editor.inspector_selected = None;
         self.editor.selected_entities.clear();
         if deleted > 0 {
@@ -238,6 +245,49 @@ impl App {
                 ToastKind::Success,
             );
         }
+    }
+
+    /// Deletes `targets` and their subtrees, recorded for undo, and returns how many entities
+    /// went. All or nothing: if undo could not restore one of them, nothing is deleted, a toast
+    /// says why and the result is `None`. The Delete key and the 🗑 button both go through here.
+    pub(in crate::app) fn editor_delete_entities(&mut self, targets: &[Entity]) -> Option<u32> {
+        // A target under another target goes with it, so only the topmost ones are deleted.
+        let mut roots: Vec<Entity> = Vec::new();
+        for &e in targets {
+            // `visited` stops the walk on a graph that is already cyclic.
+            let mut visited = std::collections::HashSet::from([e]);
+            let mut up = self.world.get::<crate::hierarchy::Parent>(e).map(|p| p.0);
+            let mut under_target = false;
+            while let Some(p) = up.filter(|&p| visited.insert(p)) {
+                under_target |= targets.contains(&p);
+                up = self.world.get::<crate::hierarchy::Parent>(p).map(|p| p.0);
+            }
+            if self.world.is_alive(e) && !under_target && !roots.contains(&e) {
+                roots.push(e);
+            }
+        }
+        // Captured once, before anything is despawned: what was checked is what undo restores.
+        let captured: Result<Vec<_>, String> = roots
+            .iter()
+            .map(|&e| subtree_to_defs(&self.world, e))
+            .collect();
+        let captured = match captured {
+            Ok(captured) => captured,
+            Err(e) => {
+                self.editor_refuse(tr("Delete cancelled", "삭제 취소됨"), &e);
+                return None;
+            }
+        };
+        let mut count = 0;
+        for (root, defs) in roots.into_iter().zip(captured) {
+            count += defs.len() as u32;
+            self.editor.cmd_history.push(EditorCmd::DeleteEntity {
+                entities: None,
+                defs,
+            });
+            self.editor_despawn_subtree(root);
+        }
+        Some(count)
     }
 
     /// Duplicate every selected entity (offset +16 px), record each for undo, and select the
@@ -258,20 +308,45 @@ impl App {
     /// parent *tag* — so a redone duplicate loses `AnimationPlayer` and `Timer`, and lands on a
     /// parent found by tag. That is the def's limitation, the same one `DeleteEntity` documents.
     pub(in crate::app) fn editor_duplicate_selection(&mut self) {
+        // Serialize every source before cloning any, so a failure duplicates nothing.
+        let sources: Result<Vec<_>, String> = self
+            .editor_effective_selection()
+            .into_iter()
+            .filter_map(|e| {
+                try_entity_to_def(&self.world, e)
+                    .map(|def| def.map(|def| (e, def.components)))
+                    .transpose()
+            })
+            .collect();
+        let sources = match sources {
+            Ok(sources) => sources,
+            Err(e) => return self.editor_refuse(tr("Duplicate failed", "복제 실패"), &e),
+        };
         let mut clones: Vec<Entity> = Vec::new();
-        for e in self.editor_effective_selection() {
+        let mut defs = Vec::new();
+        for (e, components) in sources {
             if let Some(new_entity) = self.world.clone_entity(e) {
                 if let Some(t) = self.world.get_mut::<Transform>(new_entity) {
                     t.position += Vec2::new(16.0, 16.0);
                 }
-                self.editor_copy_extras(e, new_entity);
-                let def = entity_to_def(&self.world, new_entity);
-                self.editor.cmd_history.push(EditorCmd::CreateEntity {
-                    entity: new_entity,
-                    def,
-                });
+                self.editor_copy_extras(e, new_entity, &components);
                 clones.push(new_entity);
+                match try_entity_to_def(&self.world, new_entity) {
+                    Ok(def) => defs.push(def),
+                    Err(err) => {
+                        // Redo could not recreate it, so take every clone back.
+                        for clone in clones {
+                            self.editor_despawn_subtree(clone);
+                        }
+                        return self.editor_refuse(tr("Duplicate failed", "복제 실패"), &err);
+                    }
+                }
             }
+        }
+        for (&entity, def) in clones.iter().zip(defs) {
+            self.editor
+                .cmd_history
+                .push(EditorCmd::CreateEntity { entity, def });
         }
         if let Some(&first) = clones.first() {
             self.editor.inspector_selected = Some(first);

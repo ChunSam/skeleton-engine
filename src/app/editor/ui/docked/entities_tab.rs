@@ -35,17 +35,8 @@ pub(in crate::app) fn entities_tab_body(
             if ui
                 .add_enabled(true, egui::Button::new(tr("🗑 Delete", "🗑 삭제")))
                 .clicked()
+                && app.editor_delete_entities(&[sel]).is_some_and(|n| n > 0)
             {
-                // Capture the whole subtree before despawning so undo restores every
-                // component *and* the parent links (not just tag/transform/sprite).
-                let defs = super::super::prefab::subtree_to_defs(&app.world, sel);
-                app.editor
-                    .cmd_history
-                    .push(super::super::EditorCmd::DeleteEntity {
-                        entities: None,
-                        defs,
-                    });
-                app.editor_despawn_subtree(sel);
                 app.editor.inspector_selected = None;
                 // Descendants went with it, so filter by liveness rather than by `sel`.
                 app.editor

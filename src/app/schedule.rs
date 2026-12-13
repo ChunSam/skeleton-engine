@@ -413,7 +413,8 @@ impl App {
             .resource::<crate::resources::TimeScale>()
             .map(|t| t.get())
             .unwrap_or(1.0);
-        let scaled_dt = dt * time_scale;
+        let scaled_dt = scene_dt(dt, time_scale, false);
+        self.last_scene_dt = scene_dt(dt, time_scale, pause_skip_scene);
         // Expose the real (unscaled) dt so a system can opt out of time-scaling (e.g. a hit-stop
         // controller that sets TimeScale(0) still needs real time to end its own freeze).
         if let Some(rd) = self.world.resource_mut::<crate::resources::RealDt>() {
@@ -718,6 +719,15 @@ mod follow_tests {
     }
 }
 
+/// The `dt` the game simulation advances by: `dt * time_scale`, or nothing while paused.
+fn scene_dt(dt: f32, time_scale: f32, paused: bool) -> f32 {
+    if paused {
+        0.0
+    } else {
+        dt * time_scale
+    }
+}
+
 // ── A6 editor-pause tests (native only) ─────────────────────────────────────
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod pause_tests {
@@ -791,6 +801,26 @@ mod pause_tests {
         // Negative is clamped to 0 on read.
         app.set_time_scale(-3.0);
         assert!((app.time_scale() - 0.0).abs() < 1e-6);
+    }
+
+    /// The `dt` kept for the render stage (GPU particles) follows `TimeScale` and editor pause.
+    #[test]
+    fn render_stage_dt_follows_time_scale_and_pause() {
+        assert_eq!(super::scene_dt(0.5, 0.5, false), 0.25);
+        assert_eq!(super::scene_dt(0.5, 0.0, false), 0.0);
+        assert_eq!(super::scene_dt(0.5, 2.0, true), 0.0);
+
+        let mut app = App::new();
+        app.set_time_scale(0.5);
+        app.update(1.0);
+        assert_eq!(app.last_scene_dt, 0.5);
+        app.editor.mode = EditorMode::Docked;
+        app.editor.paused = true;
+        app.update(1.0);
+        assert_eq!(app.last_scene_dt, 0.0, "paused");
+        app.editor.step_once = true;
+        app.update(1.0);
+        assert_eq!(app.last_scene_dt, 0.5, "a single step advances");
     }
 
     /// In Docked+paused mode, scene systems (index < tail_start) are skipped.

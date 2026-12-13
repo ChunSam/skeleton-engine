@@ -284,6 +284,24 @@ mod tests {
         assert!(cursor < 3, "cursor stays within the ring: {cursor}");
     }
 
+    /// A frozen frame (`TimeScale(0)`, editor pause) emits nothing — including at an infinite
+    /// rate, and from a backlog left by a rate the game raised while frozen.
+    #[test]
+    fn a_zero_dt_frame_emits_nothing() {
+        bounded("a_zero_dt_frame_emits_nothing", || {
+            for (rate, timer) in [(f32::INFINITY, 0.0), (100.0, 0.5)] {
+                let mut world = world_with(GpuParticleEmitter {
+                    spawn_rate: rate,
+                    timer,
+                    ..Default::default()
+                });
+                let mut cursor = 0;
+                let out = collect_new_particles(&mut world, 4096, 0.0, &mut cursor);
+                assert!(out.is_empty(), "rate {rate}: emitted {}", out.len());
+            }
+        });
+    }
+
     /// `capacity: 0` must emit nothing instead of panicking on `% 0`.
     #[test]
     fn zero_capacity_does_not_panic() {

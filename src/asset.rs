@@ -228,7 +228,7 @@ pub struct AssetServer {
     #[cfg(not(target_arch = "wasm32"))]
     watched_paths: std::collections::HashSet<std::sync::Arc<str>>,
     /// Maps the key of the *resolved* file the OS watcher fires on back to the *logical* dispatch
-    /// key (`asset_key(logical)`), so a change under an asset root (a packaged / foreign-cwd
+    /// keys (`asset_key(logical)`, one per spelling that named the file), so a change under an asset root (a packaged / foreign-cwd
     /// layout, where `resolve(logical) != logical`) reloads under the key the caches and
     /// registries actually stored. Keyed by `asset_key(resolve(logical))`. Native only.
     ///
@@ -236,7 +236,11 @@ pub struct AssetServer {
     /// `asset_key(logical)`, so entries are identity and dispatch is byte-identical.
     #[cfg(not(target_arch = "wasm32"))]
     watched_resolved_to_logical:
-        std::collections::HashMap<std::sync::Arc<str>, std::sync::Arc<str>>,
+        std::collections::HashMap<std::sync::Arc<str>, Vec<std::sync::Arc<str>>>,
+    /// Keys of `watched_resolved_to_logical` whose OS watch actually succeeded; the others are
+    /// tried again at the next registration. Native only.
+    #[cfg(not(target_arch = "wasm32"))]
+    watched_files: std::collections::HashSet<std::sync::Arc<str>>,
     // Channel for async loading (native only)
     #[cfg(not(target_arch = "wasm32"))]
     async_tx: std::sync::mpsc::SyncSender<async_loading::AsyncImageResult>,
@@ -329,6 +333,8 @@ impl AssetServer {
                 _watcher: watcher,
                 watched_paths: std::collections::HashSet::new(),
                 watched_resolved_to_logical: std::collections::HashMap::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                watched_files: std::collections::HashSet::new(),
                 async_tx,
                 async_rx,
                 refreshed: Vec::new(),

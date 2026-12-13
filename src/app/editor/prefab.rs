@@ -13,7 +13,7 @@ use crate::ecs::{Entity, World};
 pub(in crate::app) fn subtree_to_defs(
     world: &World,
     root: Entity,
-) -> Vec<(crate::prefab::EntityDef, Option<usize>)> {
+) -> Result<Vec<(crate::prefab::EntityDef, Option<usize>)>, String> {
     let order: Vec<Entity> = std::iter::once(root)
         .chain(crate::hierarchy::descendants(world, root))
         .collect();
@@ -24,7 +24,8 @@ pub(in crate::app) fn subtree_to_defs(
             let parent_ix = world
                 .get::<crate::hierarchy::Parent>(e)
                 .and_then(|p| index_of(p.0));
-            (entity_to_def(world, e).unwrap_or_default(), parent_ix)
+            let def = try_entity_to_def(world, e)?.unwrap_or_default();
+            Ok((def, parent_ix))
         })
         .collect()
 }
@@ -49,6 +50,23 @@ pub(in crate::app) fn entity_to_def(
     Some(def_with_components(world, entity, components))
 }
 
+/// [`entity_to_def`], but a component that fails to serialize is an error instead of being left
+/// out. Anything that keeps the def in place of the entity (clipboard, undo) must use this.
+pub(in crate::app) fn try_entity_to_def(
+    world: &World,
+    entity: Entity,
+) -> Result<Option<crate::prefab::EntityDef>, String> {
+    if !world.is_alive(entity) {
+        return Ok(None);
+    }
+    let components = world
+        .resource::<crate::prefab::SerdeComponentRegistry>()
+        .map(|r| r.try_serialize_entity(world, entity))
+        .transpose()?
+        .unwrap_or_default();
+    Ok(Some(def_with_components(world, entity, components)))
+}
+
 /// [`entity_to_def`] for a live entity whose serde components are already serialized.
 fn def_with_components(
     world: &World,
@@ -71,14 +89,30 @@ fn def_with_components(
 
 impl App {
     /// Copy the named serde-registered component off `sel` into the component clipboard.
-    /// No-op if the component isn't present or isn't serde-registered.
+    /// No-op if the component isn't present or isn't serde-registered. One that cannot be
+    /// serialized empties the clipboard (so Paste cannot apply an older value) and toasts.
     pub(in crate::app) fn copy_component(&mut self, sel: Entity, type_name: &str) {
-        let value = self
+        let Some(registry) = self
             .world
             .resource::<crate::prefab::SerdeComponentRegistry>()
-            .and_then(|r| r.serialize_entity(&self.world, sel).remove(type_name));
-        if let Some(value) = value {
+        else {
+            return;
+        };
+        if let Some(value) = registry
+            .serialize_entity(&self.world, sel)
+            .remove(type_name)
+        {
             self.editor.component_clipboard = Some((type_name.to_string(), value));
+        } else if registry
+            .component_names_for(&self.world, sel)
+            .iter()
+            .any(|n| n == type_name)
+        {
+            self.editor.component_clipboard = None;
+            self.push_editor_toast(
+                format!("{}: {type_name}", tr("Copy failed", "복사 실패")),
+                crate::app::editor::state::ToastKind::Error,
+            );
         }
     }
 
