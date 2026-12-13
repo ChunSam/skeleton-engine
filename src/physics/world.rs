@@ -243,6 +243,17 @@ impl TileCollider {
     }
 }
 
+/// What a `move_character` call did, so another one in the same frame can replace it.
+#[derive(Clone, Copy)]
+struct PendingMove {
+    frame: u64,
+    /// Where the body was headed before this frame's move.
+    base: Vector<f32>,
+    /// Where the move sent it.
+    target: Vector<f32>,
+    drop_active: bool,
+}
+
 /// rapier2d 2D physics simulation world.
 ///
 /// Owned by `PhysicsSystem` or embedded directly in a system struct.
@@ -262,6 +273,13 @@ pub struct PhysicsWorld {
     /// Set of colliders marked as one-way platforms (block from above only).
     /// `move_character` dynamically ignores collisions with these based on movement direction.
     pub(crate) one_way_colliders: std::collections::HashSet<RapierColliderHandle>,
+    /// `(character collider, tile collider)` pairs where the tile appeared on top of the
+    /// character. `move_character` ignores the tile until the character is out of it.
+    tile_exemptions: std::collections::HashSet<(RapierColliderHandle, RapierColliderHandle)>,
+    /// Counts simulation frames, to tell a repeated `move_character` from a later one.
+    move_frame: u64,
+    /// Each body's latest `move_character`.
+    pending_moves: std::collections::HashMap<RapierBodyHandle, PendingMove>,
     /// Process-unique id of this world. `PhysicsSystem` outlives a scene reset while the
     /// world does not, and a fresh world reuses rapier handles from 0 — the id is how the
     /// system tells a new world from the old one and drops its remembered contact sets.
@@ -284,6 +302,9 @@ impl PhysicsWorld {
             ccd_solver: CCDSolver::new(),
             query_pipeline: QueryPipeline::new(),
             one_way_colliders: std::collections::HashSet::new(),
+            tile_exemptions: std::collections::HashSet::new(),
+            move_frame: 0,
+            pending_moves: std::collections::HashMap::new(),
             instance_id: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -344,8 +365,10 @@ impl PhysicsWorld {
         self.one_way_colliders.contains(&handle.0)
     }
 
-    /// Advances the physics simulation by `dt` seconds.
+    /// Advances the physics simulation by `dt` seconds, in **one** step. `PhysicsSystem` calls
+    /// it with [`PhysicsTimestep::fixed_dt`](crate::physics::PhysicsTimestep).
     pub fn step(&mut self, dt: f32) {
+        self.end_move_frame();
         self.integration_params.dt = dt;
         self.physics_pipeline.step(
             &self.gravity,
@@ -362,6 +385,13 @@ impl PhysicsWorld {
             &(),
             &(),
         );
+        self.release_exemptions();
+    }
+
+    /// Ends the current `move_character` frame: later calls add to the pending move instead of
+    /// replacing it. `PhysicsSystem` calls this on every run, with or without a step.
+    pub(crate) fn end_move_frame(&mut self) {
+        self.move_frame += 1;
     }
 
     /// Returns whether a collider is currently in contact with another object (used for ground detection).

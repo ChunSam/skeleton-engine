@@ -256,6 +256,19 @@ impl PhysicsWorld {
         )
     }
 
+    /// Turns continuous collision detection (CCD) on or off for a body; **off by default**.
+    /// Returns `false` if the handle is not found.
+    ///
+    /// Fixed stepping alone still lets a body that travels further per step than a wall is
+    /// thick pass through it. Enable this for such bodies (bullets); it costs extra CPU.
+    pub fn set_ccd(&mut self, handle: BodyHandle, enabled: bool) -> bool {
+        let Some(body) = self.rigid_body_set.get_mut(handle.0) else {
+            return false;
+        };
+        body.enable_ccd(enabled);
+        true
+    }
+
     /// Removes all colliders attached to a body, then deletes the rigid body.
     pub fn remove_body(&mut self, body: &PhysicsBody) {
         // Clean up this body's colliders from the one_way set before removal.
@@ -269,7 +282,10 @@ impl PhysicsWorld {
             .unwrap_or_default();
         for collider in colliders {
             self.one_way_colliders.remove(&collider);
+            self.tile_exemptions
+                .retain(|&(a, b)| a != collider && b != collider);
         }
+        self.pending_moves.remove(&body.rigid_body_handle.0);
         self.rigid_body_set.remove(
             body.rigid_body_handle.0,
             &mut self.island_manager,

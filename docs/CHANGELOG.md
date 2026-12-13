@@ -4,6 +4,39 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.168.0
+
+### Physics: fixed timestep with interpolation, CCD, tiles painted over characters
+
+**Behaviour change.** `PhysicsSystem` used to step rapier once per frame with the frame's variable
+dt (up to 0.1 s), so one hitch could carry a fast body through a thin wall and results depended on
+frame rate.
+
+- **Fixed timestep.** New `PhysicsTimestep { fixed_dt, max_substeps }` (default `1/60`, `6` — the
+  0.1 s frame cap is six steps). Frame time accumulates and the world steps in whole `fixed_dt`s;
+  past the cap only whole steps are dropped and the fraction is kept. `fixed_dt` below `1e-4` is
+  raised to it. The resource is registered persistent, so it survives a scene reset (native).
+- **Interpolation.** A dynamic body's `Transform` is drawn between its previous and current step by
+  the accumulator's fraction, so motion stays smooth at 120 Hz. It is therefore up to one step
+  (~16 ms) behind the simulation — read `PhysicsWorld::rigid_body` for the exact pose. A teleport
+  (pose set directly on the body) shows at once.
+- **Events per step.** Contact and sensor sets are diffed after every step, so a pair that starts
+  and ends inside one frame reports both `Started`/`Stopped` (`Entered`/`Exited`).
+- **`move_character` across frames without a step.** Movement requested on frames where no step
+  ran now accumulates until the next step instead of being overwritten; a second call within the
+  same frame still replaces the first. Without `PhysicsSystem` or `step()` every call counts as one
+  frame. The collision check starts from the body's `next_position`, so a move right after a
+  teleport is tested where the character now is.
+- **New `PhysicsWorld::set_ccd(handle, enabled)`** for fast bodies; off by default.
+- **A tile painted over a standing character no longer traps it.** Only a character already
+  overlapping a tile when that tile is created is exempt from it, until it is fully out; a shallow
+  overlap within `one_way_tolerance` still counts as standing on it. Newly added tiles block
+  `move_character` before the next step. Per-tile seams were checked and do not snag (guard test).
+- `platformer_game` reads the platform's real body position for rails and riding, and carries a
+  rider who was aboard last frame by the platform's actual displacement. Known residual: walking
+  off onto adjacent ground can be carried one extra frame (~1 px at 60 fps, up to 7 px on a 0.1 s
+  frame).
+
 ## 0.167.0
 
 ### Saves and assets: the group-1 review backlog

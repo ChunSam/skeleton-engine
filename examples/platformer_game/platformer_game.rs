@@ -254,6 +254,10 @@ struct Session {
     platform: Option<MovingPlatform>,
     /// How far the moving platform travelled this frame — added to a rider's movement.
     platform_delta: Vec2,
+    /// The platform body's x (pixels) last frame.
+    platform_x: Option<f32>,
+    /// Whether the player was riding the platform last frame.
+    riding: bool,
     status: Status,
     velocity: Vec2,
     jump: InputBuffer,
@@ -294,13 +298,15 @@ fn approach(current: f32, target: f32, max_delta: f32) -> f32 {
 struct PlatformSystem;
 
 impl System for PlatformSystem {
-    fn run(&mut self, world: &mut World, dt: f32) {
+    fn run(&mut self, world: &mut World, _dt: f32) {
         let Some(mut plat) = world.resource::<Session>().and_then(|s| s.platform) else {
             return;
         };
+        // The body itself, not `Transform`: that is display-interpolated and trails the body.
         let x = world
-            .get::<Transform>(plat.entity)
-            .map(|t| t.position.x)
+            .resource::<PhysicsWorld>()
+            .and_then(|p| p.rigid_body(plat.body))
+            .map(|rb| rb.translation().x * PPU)
             .unwrap_or(plat.min_x);
         if x <= plat.min_x && plat.dir < 0.0 {
             plat.dir = 1.0;
@@ -319,7 +325,11 @@ impl System for PlatformSystem {
 
         if let Some(session) = world.resource_mut::<Session>() {
             session.platform = Some(plat);
-            session.platform_delta = Vec2::new(vx * dt, 0.0);
+            // How far the body really moved since the last frame (nothing on a frame with no
+            // physics step).
+            session.platform_delta =
+                Vec2::new(session.platform_x.map_or(0.0, |last| x - last), 0.0);
+            session.platform_x = Some(x);
         }
     }
 }
@@ -329,32 +339,63 @@ impl System for PlatformSystem {
 struct PlayerSystem;
 
 impl PlayerSystem {
-    /// How far the moving platform should carry the player this frame (zero unless standing on it).
-    fn ride(world: &World, player: Entity, grounded: bool) -> Vec2 {
+    /// How far the moving platform should carry the player this frame (zero unless standing on
+    /// it now or last frame), updating [`Session::riding`].
+    fn ride(world: &mut World, player: Entity, grounded: bool) -> Vec2 {
+        let was_riding = world.resource::<Session>().is_some_and(|s| s.riding);
+        let (carry, riding) = Self::carry(world, player, grounded, was_riding);
+        if let Some(session) = world.resource_mut::<Session>() {
+            session.riding = riding;
+        }
+        carry
+    }
+
+    fn carry(world: &World, player: Entity, grounded: bool, was_riding: bool) -> (Vec2, bool) {
         if !grounded {
-            return Vec2::ZERO;
+            return (Vec2::ZERO, false);
         }
         let Some(session) = world.resource::<Session>() else {
-            return Vec2::ZERO;
+            return (Vec2::ZERO, false);
         };
         let Some(plat) = session.platform else {
-            return Vec2::ZERO;
+            return (Vec2::ZERO, false);
         };
+        let Some(physics) = world.resource::<PhysicsWorld>() else {
+            return (Vec2::ZERO, false);
+        };
+        // Where the bodies are (and are headed), in pixels.
         let (Some(p), Some(q)) = (
-            world.get::<Transform>(player),
-            world.get::<Transform>(plat.entity),
+            world
+                .get::<PhysicsBody>(player)
+                .and_then(|b| physics.rigid_body(b.rigid_body_handle))
+                .map(|rb| rb.next_position().translation),
+            physics.rigid_body(plat.body).map(|rb| *rb.translation()),
         ) else {
-            return Vec2::ZERO;
+            return (Vec2::ZERO, false);
         };
-        let feet = p.position.y + PLAYER_HALF_PX.y;
-        let deck = q.position.y - PLATFORM_HALF_PX.y;
-        let overlap_x =
-            (p.position.x - q.position.x).abs() <= PLATFORM_HALF_PX.x + PLAYER_HALF_PX.x;
-        if overlap_x && (feet - deck).abs() <= 6.0 {
-            session.platform_delta
-        } else {
-            Vec2::ZERO
-        }
+        let p = Vec2::new(p.x, p.y) * PPU;
+        let q = Vec2::new(q.x, q.y) * PPU;
+        ride_carry(was_riding, p, q, session.platform_delta)
+    }
+}
+
+/// Whether a player centred at `p` stands on the deck centred at `q` (pixels).
+fn on_deck(p: Vec2, q: Vec2) -> bool {
+    let feet = p.y + PLAYER_HALF_PX.y;
+    let deck = q.y - PLATFORM_HALF_PX.y;
+    let overlap_x = (p.x - q.x).abs() <= PLATFORM_HALF_PX.x + PLAYER_HALF_PX.x;
+    overlap_x && (feet - deck).abs() <= 6.0
+}
+
+/// How far the platform carries a grounded player, and whether they ride it from here on.
+///
+/// A player who was riding gets the deck's movement first and is judged after it: on a long
+/// frame the deck can move further than the overlap, out from under a rider near its end.
+fn ride_carry(was_riding: bool, p: Vec2, q: Vec2, delta: Vec2) -> (Vec2, bool) {
+    if was_riding || on_deck(p, q) {
+        (delta, on_deck(p + delta, q))
+    } else {
+        (Vec2::ZERO, false)
     }
 }
 
@@ -749,6 +790,7 @@ fn respawn(world: &mut World, to_spawn: bool) {
         s.velocity = Vec2::ZERO;
         s.jump = InputBuffer::default();
         s.status = Status::Playing;
+        s.riding = false;
     }
 }
 
@@ -1171,6 +1213,8 @@ fn build_app() -> App {
         door_cells: cells_with('D'),
         platform,
         platform_delta: Vec2::ZERO,
+        platform_x: None,
+        riding: false,
         status: Status::Playing,
         velocity: Vec2::ZERO,
         jump: InputBuffer::default(),
@@ -1790,4 +1834,25 @@ fn generate_tileset(path: &str) {
     img.save(path)
         .unwrap_or_else(|e| panic!("could not write {path}: {e}"));
     println!("wrote {path} — 4x4 edge-16 autotile sheet, {CELL} px cells");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 3 px of the player over the left end; a 0.1 s frame then moves the deck 7 px right.
+    #[test]
+    fn a_rider_on_the_edge_is_carried_through_a_long_frame() {
+        let before = Vec2::new(300.0, 200.0);
+        let delta = Vec2::new(PLATFORM_SPEED * 0.1, 0.0);
+        let player = Vec2::new(
+            before.x - PLATFORM_HALF_PX.x - PLAYER_HALF_PX.x + 3.0,
+            before.y - PLATFORM_HALF_PX.y - PLAYER_HALF_PX.y,
+        );
+        let (_, riding) = ride_carry(false, player, before, Vec2::ZERO);
+        assert!(riding);
+        let (carry, riding) = ride_carry(riding, player, before + delta, delta);
+        assert_eq!(carry, delta);
+        assert!(riding, "still aboard after the carry");
+    }
 }

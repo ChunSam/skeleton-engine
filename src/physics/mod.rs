@@ -7,7 +7,7 @@ pub mod world;
 pub use body::{despawn_with_body, release_physics, PhysicsBody};
 pub use character::CharacterController;
 pub use events::{CollisionEvent, TriggerEvent};
-pub use system::PhysicsSystem;
+pub use system::{PhysicsSystem, PhysicsTimestep};
 pub use world::{
     sync_tilemap_entity_colliders, BodyHandle, ColliderHandle, CollisionGroups, JointHandle,
     PhysicsWorld, RaycastHit, SolidTiles, TileCollider, TileColliderIndex, TilemapColliders,

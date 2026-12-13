@@ -328,6 +328,8 @@ impl App {
         app.register_persistent::<crate::ui::FocusRingStyle>();
         app.register_persistent::<crate::ui::StickNavConfig>();
         app.register_persistent::<crate::resources::FrameConfig>();
+        #[cfg(not(target_arch = "wasm32"))]
+        app.register_persistent::<crate::physics::PhysicsTimestep>();
         // Not engine-inserted, but engine-read every frame — and losing this one does not revert a
         // value, it silently switches letterboxing off and stretches a fixed-aspect layout.
         app.register_persistent::<crate::resources::DesignResolution>();
@@ -1087,6 +1089,30 @@ mod tests {
 
         assert!(paint_jobs_contain_callbacks(&[callback]));
         assert!(!paint_jobs_contain_callbacks(&[]));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_physics_timestep_survives_a_scene_reset() {
+        struct Empty;
+        impl Scene for Empty {
+            fn on_enter(&mut self, _w: &mut World, _s: &mut crate::scene::SystemRegistrar) {}
+            fn on_exit(&mut self, _w: &mut World) {}
+        }
+        let custom = crate::physics::PhysicsTimestep {
+            fixed_dt: 1.0 / 120.0,
+            max_substeps: 12,
+        };
+        let mut app = App::new();
+        app.world.insert_resource(custom);
+        app.set_scene(Box::new(Empty));
+        app.update(1.0 / 60.0);
+        app.set_scene(Box::new(Empty));
+        app.update(1.0 / 60.0);
+        assert_eq!(
+            app.world.resource::<crate::physics::PhysicsTimestep>(),
+            Some(&custom)
+        );
     }
 
     #[test]
