@@ -108,6 +108,8 @@ impl PhysicsWorld {
                 handles.push(pair);
             }
         }
+        let created: Vec<_> = handles.iter().map(|(_, c)| c.0).collect();
+        self.admit_new_tiles(&created);
         handles
     }
 
@@ -204,11 +206,14 @@ impl PhysicsWorld {
             .collect();
         // Sort by row then col for deterministic, stable ordering.
         to_add.sort_unstable();
+        let mut created = Vec::with_capacity(to_add.len());
         for (row_idx, col_idx) in to_add {
             let kind = desired[&(row_idx, col_idx)];
             let pair = create_tile_collider(self, tilemap, ppu, half, row_idx, col_idx, kind);
             index.cells.insert((row_idx, col_idx), pair);
+            created.push(pair.1 .0);
         }
+        self.admit_new_tiles(&created);
     }
 }
 
@@ -380,6 +385,7 @@ pub fn sync_tilemap_entity_colliders(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::physics::character::CharacterController;
     use crate::tilemap::TilemapAtlas;
 
     fn make_world() -> PhysicsWorld {
@@ -722,5 +728,263 @@ mod tests {
             9,
             "old colliders must be removed, not leaked"
         );
+    }
+
+    // ── Character vs. tile seams / tiles painted over a character ────────────
+
+    const PPU: f32 = 32.0;
+    const DT: f32 = 1.0 / 60.0;
+
+    /// A 0.4-half-extent box or circle character at `pos` (physics units).
+    fn character(
+        world: &mut PhysicsWorld,
+        pos: glam::Vec2,
+        round: bool,
+    ) -> (CharacterController, BodyHandle, ColliderHandle) {
+        let (b, c) = if round {
+            world.add_kinematic_circle(pos, 0.4)
+        } else {
+            world.add_kinematic_box(pos, 0.4, 0.4)
+        };
+        (CharacterController::new(), b, c)
+    }
+
+    /// Run one frame of movement (pixels) and return the resulting position.
+    fn walk(
+        world: &mut PhysicsWorld,
+        ch: &mut (CharacterController, BodyHandle, ColliderHandle),
+        desired: glam::Vec2,
+    ) -> glam::Vec2 {
+        world.move_character(&mut ch.0, ch.1, ch.2, desired, DT, PPU);
+        world.step(DT);
+        let t = world.rigid_body(ch.1).unwrap().translation();
+        glam::Vec2::new(t.x, t.y)
+    }
+
+    /// Guard: not a bug. The tolerance covers the controller's own jitter, which a single
+    /// seamless floor collider shows too.
+    #[test]
+    fn a_character_running_over_a_tile_row_does_not_snag_on_seams() {
+        for round in [false, true] {
+            for speed_px in [1.0_f32, 4.0, 13.0] {
+                let atlas = TilemapAtlas::new("tiles.png", 4, 4);
+                let tilemap =
+                    Tilemap::new(atlas, vec![vec![1u32; 40]], 32.0, glam::Vec2::new(0.0, 0.0));
+                let mut world = make_world();
+                world.add_static_from_tilemap(&tilemap, PPU, solid_kind);
+                // Row spans y 0..1; start resting just above it.
+                let mut ch = character(&mut world, glam::Vec2::new(1.0, -0.45), round);
+                world.step(DT);
+                // Settle under "gravity".
+                let mut pos = glam::Vec2::ZERO;
+                for _ in 0..30 {
+                    pos = walk(&mut world, &mut ch, glam::Vec2::new(0.0, 4.0));
+                }
+                let rest_y = pos.y;
+                for frame in 0..80 {
+                    let next = walk(&mut world, &mut ch, glam::Vec2::new(speed_px, 4.0));
+                    let dx = next.x - pos.x;
+                    assert!(
+                        (dx - speed_px / PPU).abs() < 0.01,
+                        "snag (round={round}, {speed_px}px) frame {frame} at x {}: moved {dx}",
+                        pos.x
+                    );
+                    assert!(
+                        (next.y - rest_y).abs() < 0.1 && ch.0.grounded,
+                        "left the floor (round={round}, {speed_px}px) frame {frame}: {next}, grounded {}",
+                        ch.0.grounded
+                    );
+                    pos = next;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_character_can_leave_a_tile_painted_over_it() {
+        // Row 2 is the floor; the character rests on it in the cell that gets painted.
+        for round in [false, true] {
+            for off in [-0.3_f32, -0.05, 0.0, 0.05, 0.3] {
+                for dir in [(4.0, 4.0), (-4.0, 4.0), (0.0, -4.0)] {
+                    let atlas = TilemapAtlas::new("tiles.png", 4, 4);
+                    let tiles = vec![vec![0u32; 20], vec![0; 20], vec![1; 20]];
+                    let mut tilemap = Tilemap::new(atlas, tiles, 32.0, glam::Vec2::ZERO);
+                    let mut world = make_world();
+                    let mut index = TileColliderIndex::new();
+                    world.sync_static_from_tilemap(&tilemap, PPU, solid_kind, &mut index);
+                    let start = glam::Vec2::new(10.5 + off, 1.592);
+                    let mut ch = character(&mut world, start, round);
+                    world.step(DT);
+
+                    assert!(tilemap.set_tile(1, 10, 1));
+                    world.sync_static_from_tilemap(&tilemap, PPU, solid_kind, &mut index);
+                    world.step(DT);
+
+                    let dir = glam::Vec2::from(dir);
+                    let mut pos = start;
+                    for _ in 0..40 {
+                        pos = walk(&mut world, &mut ch, dir);
+                    }
+                    let moved = pos - start;
+                    let out = if dir.x == 0.0 {
+                        moved.y < -1.0
+                    } else {
+                        // Walked out sideways without sinking through the floor.
+                        moved.x * dir.x.signum() > 1.0 && moved.y.abs() < 0.05
+                    };
+                    assert!(
+                        out,
+                        "stuck in a painted tile (round={round}, off {off}, {dir}): {moved}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A character created or teleported deep into an existing wall gets no exemption: it
+    /// cannot go further in.
+    #[test]
+    fn a_character_overlapping_an_older_tile_cannot_go_deeper() {
+        for teleport in [false, true] {
+            let atlas = TilemapAtlas::new("tiles.png", 4, 4);
+            // One wall tile spanning x 3..4, y 0..1.
+            let tilemap = Tilemap::new(atlas, vec![vec![0, 0, 0, 1]], 32.0, glam::Vec2::ZERO);
+            let mut world = make_world();
+            world.add_static_from_tilemap(&tilemap, PPU, solid_kind);
+            let deep = glam::Vec2::new(2.9, 0.5);
+            let at = if teleport {
+                glam::Vec2::new(1.0, 0.5)
+            } else {
+                deep
+            };
+            let mut ch = character(&mut world, at, false);
+            world.step(DT);
+            if teleport {
+                world
+                    .rigid_body_mut(ch.1)
+                    .unwrap()
+                    .set_translation(rapier2d::prelude::Vector::new(deep.x, deep.y), true);
+                world.step(DT);
+            }
+            let mut pos = deep;
+            for _ in 0..20 {
+                pos = walk(&mut world, &mut ch, glam::Vec2::new(4.0, 0.0));
+            }
+            assert!(
+                pos.x < deep.x + 0.02,
+                "teleport={teleport}: went in to {pos}"
+            );
+        }
+    }
+
+    /// The collision cast must start where a teleport put the body, even before a step.
+    #[test]
+    fn a_move_right_after_a_teleport_stops_at_the_wall() {
+        let mut world = make_world();
+        world.add_static_box(glam::Vec2::new(5.0, 0.0), 0.5, 2.0);
+        let mut ch = character(&mut world, glam::Vec2::ZERO, false);
+        world.step(DT);
+        world
+            .rigid_body_mut(ch.1)
+            .unwrap()
+            .set_translation(rapier2d::prelude::Vector::new(4.0, 0.0), true);
+        let pos = walk(&mut world, &mut ch, glam::Vec2::new(64.0, 0.0));
+        assert!((pos.x - 4.1).abs() < 0.03, "{pos}");
+    }
+
+    #[test]
+    fn a_painted_tile_is_solid_again_once_the_character_is_out() {
+        let atlas = TilemapAtlas::new("tiles.png", 4, 4);
+        let mut tilemap = Tilemap::new(atlas, vec![vec![0u32; 5]], 32.0, glam::Vec2::ZERO);
+        let mut world = make_world();
+        let mut index = TileColliderIndex::new();
+        world.sync_static_from_tilemap(&tilemap, PPU, solid_kind, &mut index);
+        let mut ch = character(&mut world, glam::Vec2::new(2.5, 0.5), false);
+        world.step(DT);
+        assert!(tilemap.set_tile(0, 2, 1));
+        world.sync_static_from_tilemap(&tilemap, PPU, solid_kind, &mut index);
+        let mut pos = glam::Vec2::ZERO;
+        for _ in 0..20 {
+            pos = walk(&mut world, &mut ch, glam::Vec2::new(4.0, 0.0));
+        }
+        assert!(pos.x > 4.0, "did not get out: {pos}");
+        for _ in 0..40 {
+            pos = walk(&mut world, &mut ch, glam::Vec2::new(-4.0, 0.0));
+        }
+        assert!(pos.x > 3.39, "walked back into the tile: {pos}");
+    }
+
+    /// A 5×1 row (empty) with a character in cell 1; returns what is needed to paint it.
+    fn row_with_character(
+        x: f32,
+    ) -> (
+        PhysicsWorld,
+        Tilemap,
+        TileColliderIndex,
+        (CharacterController, BodyHandle, ColliderHandle),
+    ) {
+        let atlas = TilemapAtlas::new("tiles.png", 4, 4);
+        let tilemap = Tilemap::new(atlas, vec![vec![0u32; 5]], 32.0, glam::Vec2::ZERO);
+        let mut world = make_world();
+        let mut index = TileColliderIndex::new();
+        world.sync_static_from_tilemap(&tilemap, PPU, solid_kind, &mut index);
+        let ch = character(&mut world, glam::Vec2::new(x, 0.5), false);
+        world.step(DT);
+        (world, tilemap, index, ch)
+    }
+
+    /// A new wall blocks a move made before any step has seen it.
+    #[test]
+    fn a_tile_added_ahead_blocks_before_the_next_step() {
+        let (mut world, mut tilemap, mut index, mut ch) = row_with_character(1.0);
+        assert!(tilemap.set_tile(0, 2, 1));
+        world.sync_static_from_tilemap(&tilemap, PPU, solid_kind, &mut index);
+        let pos = walk(&mut world, &mut ch, glam::Vec2::new(64.0, 0.0));
+        assert!(pos.x < 1.61, "went through the new wall: {pos}");
+    }
+
+    #[test]
+    fn a_teleport_back_into_a_left_tile_gets_no_exemption() {
+        let (mut world, mut tilemap, mut index, mut ch) = row_with_character(2.5);
+        assert!(tilemap.set_tile(0, 2, 1));
+        world.sync_static_from_tilemap(&tilemap, PPU, solid_kind, &mut index);
+        let out = walk(&mut world, &mut ch, glam::Vec2::new(64.0, 0.0));
+        assert!(out.x > 4.0, "did not get out: {out}");
+        world
+            .rigid_body_mut(ch.1)
+            .unwrap()
+            .set_translation(rapier2d::prelude::Vector::new(1.9, 0.5), true);
+        world.step(DT);
+        let mut pos = glam::Vec2::ZERO;
+        for _ in 0..10 {
+            pos = walk(&mut world, &mut ch, glam::Vec2::new(4.0, 0.0));
+        }
+        assert!(pos.x < 1.92, "went deeper: {pos}");
+    }
+
+    /// Feet 0.01 below the top of a tile that appears under them: a landing, not a paint-over.
+    #[test]
+    fn a_tile_appearing_barely_over_the_feet_is_stood_on() {
+        for one_way in [true, false] {
+            let atlas = TilemapAtlas::new("tiles.png", 4, 4);
+            let tilemap = Tilemap::new(atlas, vec![vec![1u32; 6]], 32.0, glam::Vec2::ZERO);
+            let mut world = make_world();
+            let start = glam::Vec2::new(2.0, -0.39);
+            let mut ch = character(&mut world, start, false);
+            world.step(DT);
+            world.add_static_from_tilemap(&tilemap, PPU, |_| {
+                Some(if one_way {
+                    TileCollider::one_way()
+                } else {
+                    TileCollider::solid()
+                })
+            });
+            let mut pos = start;
+            for _ in 0..30 {
+                pos = walk(&mut world, &mut ch, glam::Vec2::new(2.0, 4.0));
+            }
+            assert!(pos.y < -0.37, "one_way={one_way}: sank to {pos}");
+            assert!(pos.x > start.x + 1.0, "one_way={one_way}: stuck at {pos}");
+        }
     }
 }

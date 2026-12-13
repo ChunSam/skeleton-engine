@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use glam::Vec2;
 use rapier2d::prelude::ColliderHandle as RapierColliderHandle;
+use rapier2d::prelude::RigidBody;
 use rapier2d::prelude::RigidBodyHandle as RapierBodyHandle;
 
 use crate::components::Transform;
@@ -10,7 +11,86 @@ use crate::physics::body::PhysicsBody;
 use crate::physics::events::{CollisionEvent, TriggerEvent};
 use crate::physics::world::{BodyHandle, PhysicsWorld, TilemapColliders};
 
-/// General-purpose physics system: steps the simulation every frame and syncs transforms.
+/// How [`PhysicsSystem`] slices frame time into simulation steps.
+///
+/// Insert as a World resource to override; absent = [`Default`] (1/60 s, at most 6 per frame).
+/// `App` registers it persistent, so an override survives scene changes.
+/// Frame time is accumulated and the world advances in whole `fixed_dt` steps, so results do
+/// not depend on the frame rate. Whole steps beyond `max_substeps` in one frame are dropped (the
+/// simulation slows down instead of spiralling); the fraction of a step is kept. A `fixed_dt`
+/// that is not a positive finite number falls back to the default, one below
+/// [`MIN_FIXED_DT`](Self::MIN_FIXED_DT) is raised to it; `max_substeps` of 0 counts as 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhysicsTimestep {
+    /// Length of one simulation step in seconds.
+    pub fixed_dt: f32,
+    /// Most steps run in a single frame.
+    pub max_substeps: u32,
+}
+
+impl Default for PhysicsTimestep {
+    fn default() -> Self {
+        Self {
+            fixed_dt: 1.0 / 60.0,
+            // `App` caps a frame at 0.1 s, which is six of these.
+            max_substeps: 6,
+        }
+    }
+}
+
+impl PhysicsTimestep {
+    /// Shortest step length used, in seconds.
+    pub const MIN_FIXED_DT: f32 = 1e-4;
+}
+
+/// Rounding slack, as a fraction of a step, so that e.g. `0.1` s still counts as six `1/60`.
+const STEP_SLACK: f32 = 1e-4;
+
+/// A body's position and angle (physics units, radians).
+#[derive(Clone, Copy, PartialEq)]
+struct Pose {
+    position: Vec2,
+    angle: f32,
+}
+
+impl Pose {
+    fn of(body: &RigidBody) -> Self {
+        let t = body.translation();
+        Self {
+            position: Vec2::new(t.x, t.y),
+            angle: body.rotation().angle(),
+        }
+    }
+}
+
+/// The states before and after a dynamic body's latest step.
+#[derive(Clone, Copy)]
+struct Interpolation {
+    previous: Pose,
+    current: Pose,
+}
+
+impl Interpolation {
+    /// `previous` → `current` at `alpha`, turning the short way round.
+    fn at(&self, alpha: f32) -> Pose {
+        use std::f32::consts::{PI, TAU};
+        let turn = (self.current.angle - self.previous.angle + PI).rem_euclid(TAU) - PI;
+        Pose {
+            position: self.previous.position.lerp(self.current.position, alpha),
+            angle: self.previous.angle + turn * alpha,
+        }
+    }
+}
+
+/// General-purpose physics system: advances the simulation in fixed steps ([`PhysicsTimestep`])
+/// and syncs transforms.
+///
+/// **Display interpolation:** a dynamic body's `Transform` is blended between its previous and
+/// current simulation state by the fraction of a step still unsimulated, so it moves smoothly at
+/// any frame rate (and trails the simulation by up to one step). Code that needs the exact state
+/// should read it from [`PhysicsWorld::rigid_body`]. A body the game moved itself (teleport) is
+/// shown where it was put, and kinematic bodies are never blended: they show their latest
+/// requested position.
 ///
 /// Positions and sizes used when creating bodies in `PhysicsWorld` are in physics units.
 /// This system multiplies Rapier results by `pixels_per_unit` to write pixel coordinates
@@ -73,6 +153,10 @@ pub struct PhysicsSystem {
     col_stopped: Vec<(Entity, Entity)>,
     trig_entered: Vec<(Entity, Entity)>,
     trig_exited: Vec<(Entity, Entity)>,
+    /// Frame time not yet simulated (seconds).
+    accumulator: f32,
+    /// Display-interpolation state per dynamic body, kept between frames.
+    poses: HashMap<RapierBodyHandle, Interpolation>,
     // Guard flags: emit the missing-registration warning at most once per event type.
     warned_missing_collision_events: bool,
     warned_missing_trigger_events: bool,
@@ -98,6 +182,8 @@ impl PhysicsSystem {
             col_stopped: Vec::new(),
             trig_entered: Vec::new(),
             trig_exited: Vec::new(),
+            accumulator: 0.0,
+            poses: HashMap::new(),
             warned_missing_collision_events: false,
             warned_missing_trigger_events: false,
         }
@@ -139,50 +225,59 @@ fn entity_pair(
 }
 
 impl PhysicsSystem {
-    /// Schedule label for ordering via `add_system_labeled` (e.g. `.after(PhysicsSystem::LABEL)`).
-    pub const LABEL: crate::ecs::schedule::SystemLabel = "engine::physics";
-}
-
-impl System for PhysicsSystem {
-    fn run(&mut self, world: &mut World, dt: f32) {
-        let Some(mut physics) = world.remove_resource::<PhysicsWorld>() else {
-            return;
-        };
-
-        // A scene reset drops `PhysicsWorld` but not this system. The new world reuses rapier
-        // handles from 0, so last scene's pairs would read as "still touching" (no `Started` /
-        // `Entered` after a restart) or end as `Stopped` for despawned entities. Forget them.
-        if self.world_id != Some(physics.instance_id()) {
-            self.world_id = Some(physics.instance_id());
-            self.active_contacts.clear();
-            self.active_intersections.clear();
+    /// Adds `dt` to the accumulator and takes whole steps out of it. Returns the step length,
+    /// the number of steps to run and the interpolation factor (the fraction of a step left).
+    /// Also brings the interpolation state up to date with what the game did to the bodies.
+    fn prepare(&mut self, physics: &PhysicsWorld, world: &World, dt: f32) -> (f32, u32, f32) {
+        let mut step = world
+            .resource::<PhysicsTimestep>()
+            .copied()
+            .unwrap_or_default();
+        if !(step.fixed_dt.is_finite() && step.fixed_dt > 0.0) {
+            step.fixed_dt = PhysicsTimestep::default().fixed_dt;
         }
+        step.fixed_dt = step.fixed_dt.max(PhysicsTimestep::MIN_FIXED_DT);
 
-        physics.step(dt);
-
-        // ── Build collider→entity map (reused for both diff passes) ───────────
-        // Three owners: a `PhysicsBody`'s own collider; any other collider attached to that
-        // body (a foot sensor, a hitbox); and tile colliders owned by a `TilemapColliders`
-        // entity. Mapping only the first dropped every contact with the other two.
-        self.col_map.clear();
-        self.body_map.clear();
-        for (e, b) in world.query::<PhysicsBody>() {
-            self.col_map.insert(b.collider_handle.0, e);
-            self.body_map.insert(b.rigid_body_handle.0, e);
-        }
-        // No "every collider is already mapped" shortcut by count: a `PhysicsBody` whose rapier
-        // body was removed still adds a (stale) entry, so equal counts do not mean coverage.
-        for (h, c) in physics.collider_set.iter() {
-            if let Some(&e) = c.parent().and_then(|rb| self.body_map.get(&rb)) {
-                self.col_map.entry(h).or_insert(e);
+        // Track dynamic bodies. A pose that differs from the one this system left behind was
+        // set by the game, so it is shown as is rather than blended towards.
+        self.poses.retain(|h, _| {
+            physics
+                .rigid_body_set
+                .get(*h)
+                .is_some_and(|b| b.is_dynamic())
+        });
+        for (_, body) in world.query::<PhysicsBody>() {
+            let handle = body.rigid_body_handle.0;
+            let Some(rb) = physics.rigid_body_set.get(handle) else {
+                continue;
+            };
+            if !rb.is_dynamic() {
+                continue;
             }
-        }
-        for (e, tiles) in world.query::<TilemapColliders>() {
-            for h in tiles.collider_handles() {
-                self.col_map.entry(h).or_insert(e);
+            let pose = Pose::of(rb);
+            let snapped = Interpolation {
+                previous: pose,
+                current: pose,
+            };
+            let state = self.poses.entry(handle).or_insert(snapped);
+            if state.current != pose {
+                *state = snapped;
             }
         }
 
+        if dt.is_finite() && dt > 0.0 {
+            self.accumulator += dt;
+        }
+        let whole = (self.accumulator / step.fixed_dt + STEP_SLACK).floor();
+        self.accumulator = (self.accumulator - whole * step.fixed_dt).max(0.0);
+        let steps = (whole as u32).min(step.max_substeps.max(1));
+        let alpha = (self.accumulator / step.fixed_dt).clamp(0.0, 1.0);
+        (step.fixed_dt, steps, alpha)
+    }
+
+    /// Diffs the touching / overlapping entity pairs against the last call and sends the
+    /// transitions. `col_map` must be built.
+    fn emit_events(&mut self, physics: &PhysicsWorld, world: &mut World) {
         // ── Collision event diff (per entity pair) ────────────────────────────
         self.current_contacts.clear();
         self.current_contacts.extend(
@@ -256,6 +351,75 @@ impl System for PhysicsSystem {
             }
         }
         // ── end sensor event diff ─────────────────────────────────────────────
+    }
+
+    /// Schedule label for ordering via `add_system_labeled` (e.g. `.after(PhysicsSystem::LABEL)`).
+    pub const LABEL: crate::ecs::schedule::SystemLabel = "engine::physics";
+}
+
+impl System for PhysicsSystem {
+    fn run(&mut self, world: &mut World, dt: f32) {
+        let Some(mut physics) = world.remove_resource::<PhysicsWorld>() else {
+            return;
+        };
+
+        // A scene reset drops `PhysicsWorld` but not this system. The new world reuses rapier
+        // handles from 0, so last scene's pairs would read as "still touching" (no `Started` /
+        // `Entered` after a restart) or end as `Stopped` for despawned entities. Forget them.
+        if self.world_id != Some(physics.instance_id()) {
+            self.world_id = Some(physics.instance_id());
+            self.active_contacts.clear();
+            self.active_intersections.clear();
+            self.accumulator = 0.0;
+            self.poses.clear();
+        }
+
+        let (fixed_dt, steps, alpha) = self.prepare(&physics, world, dt);
+
+        // ── Build collider→entity map (reused for both diff passes) ───────────
+        // Three owners: a `PhysicsBody`'s own collider; any other collider attached to that
+        // body (a foot sensor, a hitbox); and tile colliders owned by a `TilemapColliders`
+        // entity. Mapping only the first dropped every contact with the other two.
+        self.col_map.clear();
+        self.body_map.clear();
+        for (e, b) in world.query::<PhysicsBody>() {
+            self.col_map.insert(b.collider_handle.0, e);
+            self.body_map.insert(b.rigid_body_handle.0, e);
+        }
+        // No "every collider is already mapped" shortcut by count: a `PhysicsBody` whose rapier
+        // body was removed still adds a (stale) entry, so equal counts do not mean coverage.
+        for (h, c) in physics.collider_set.iter() {
+            if let Some(&e) = c.parent().and_then(|rb| self.body_map.get(&rb)) {
+                self.col_map.entry(h).or_insert(e);
+            }
+        }
+        for (e, tiles) in world.query::<TilemapColliders>() {
+            for h in tiles.collider_handles() {
+                self.col_map.entry(h).or_insert(e);
+            }
+        }
+
+        // Contacts are compared after **every** step, so one that begins and ends inside a
+        // single frame is still reported. A frame with no step compares once (despawns).
+        for _ in 0..steps {
+            for (handle, state) in &mut self.poses {
+                if let Some(rb) = physics.rigid_body_set.get(*handle) {
+                    state.previous = Pose::of(rb);
+                }
+            }
+            physics.step(fixed_dt);
+            self.emit_events(&physics, world);
+        }
+        if steps == 0 {
+            self.emit_events(&physics, world);
+        } else {
+            for (handle, state) in &mut self.poses {
+                if let Some(rb) = physics.rigid_body_set.get(*handle) {
+                    state.current = Pose::of(rb);
+                }
+            }
+        }
+        physics.end_move_frame();
 
         // borrow checker: collect (entity, handle) pairs first so we can re-borrow world
         self.body_pairs.clear();
@@ -268,8 +432,18 @@ impl System for PhysicsSystem {
         let scale = self.pixels_per_unit.max(f32::EPSILON);
         for &(entity, handle) in &self.body_pairs {
             if let Some(body) = physics.rigid_body_set.get(handle.0) {
-                let t = *body.translation();
-                let angle = body.rotation().angle();
+                let pose = match self.poses.get(&handle.0) {
+                    Some(state) if body.is_dynamic() => state.at(alpha),
+                    // Kinematic: the pending target, so a frame with no step still shows the
+                    // latest move. Equal to the position for fixed bodies and after a step.
+                    _ => {
+                        let next = body.next_position();
+                        Pose {
+                            position: Vec2::new(next.translation.x, next.translation.y),
+                            angle: next.rotation.angle(),
+                        }
+                    }
+                };
                 // Only write rotation back when the body actually owns it. A rotation-LOCKED
                 // body's rapier angle is pinned at 0, so copying it into the Transform
                 // clobbered whatever rotation the game had set itself — a sprite facing, a
@@ -278,9 +452,9 @@ impl System for PhysicsSystem {
                 // guard test could not see it because it only checked unlocked bodies.
                 let owns_rotation = !body.is_rotation_locked();
                 if let Some(tr) = world.get_mut::<Transform>(entity) {
-                    tr.position = Vec2::new(t.x * scale, t.y * scale);
+                    tr.position = pose.position * scale;
                     if owns_rotation {
-                        tr.rotation = angle;
+                        tr.rotation = pose.angle;
                     }
                 }
             }
@@ -399,6 +573,8 @@ mod tests {
         world.add_component(e, Transform::default());
 
         let dt = 1.0 / 60.0;
+        // Display trails by one step: the second frame shows the state after the first.
+        system.run(&mut world, dt);
         system.run(&mut world, dt);
 
         let rotation = world.get_mut::<Transform>(e).unwrap().rotation;
@@ -1004,5 +1180,320 @@ mod tests {
             1,
             "the tile contact must be reported; events: {evs:?}"
         );
+    }
+
+    // ── Fixed step + interpolation + CCD ─────────────────────────────────────
+
+    /// A box fired downwards (+y) at `speed` towards a floor 0.5 units thick at y = 0.
+    fn bullet_over_thin_floor(speed: f32) -> (World, Entity, BodyHandle) {
+        let mut physics = PhysicsWorld::new(Vec2::ZERO);
+        physics.add_static_box(Vec2::ZERO, 5.0, 0.25);
+        let (rb, col) = physics.add_dynamic_box(Vec2::new(0.0, -1.25), 0.1, 0.1, true);
+        physics
+            .rigid_body_mut(rb)
+            .unwrap()
+            .set_linvel(rapier2d::prelude::Vector::new(0.0, speed), true);
+        let mut world = World::new();
+        world.insert_resource(physics);
+        let e = spawn_body(&mut world, rb, col);
+        (world, e, rb)
+    }
+
+    fn body_pos(world: &World, rb: BodyHandle) -> Vec2 {
+        let physics = world.resource::<PhysicsWorld>().unwrap();
+        let t = physics.rigid_body(rb).unwrap().translation();
+        Vec2::new(t.x, t.y)
+    }
+
+    fn run_frames(system: &mut PhysicsSystem, world: &mut World, dt: f32, n: usize) {
+        for _ in 0..n {
+            system.run(world, dt);
+        }
+    }
+
+    #[test]
+    fn a_frame_hitch_stops_on_a_thin_floor_like_smooth_frames() {
+        let (mut hitch, _, rb_h) = bullet_over_thin_floor(30.0);
+        let mut system = PhysicsSystem::new(1.0);
+        system.run(&mut hitch, 0.1);
+        run_frames(&mut system, &mut hitch, 1.0 / 60.0, 30);
+
+        let (mut smooth, _, rb_s) = bullet_over_thin_floor(30.0);
+        let mut system = PhysicsSystem::new(1.0);
+        run_frames(&mut system, &mut smooth, 1.0 / 60.0, 36);
+
+        let (h, s) = (body_pos(&hitch, rb_h), body_pos(&smooth, rb_s));
+        assert!(
+            s.y < 0.0,
+            "smooth frames must stop on the floor, y = {}",
+            s.y
+        );
+        assert!(h.y < 0.0, "a hitch must not tunnel, y = {}", h.y);
+        assert!((h - s).length() < 1e-3, "hitch {h} vs smooth {s}");
+    }
+
+    #[test]
+    fn ccd_stops_a_body_that_fixed_steps_alone_let_through() {
+        for ccd in [false, true] {
+            let (mut world, _, rb) = bullet_over_thin_floor(200.0);
+            assert!(world
+                .resource_mut::<PhysicsWorld>()
+                .unwrap()
+                .set_ccd(rb, ccd));
+            run_frames(&mut PhysicsSystem::new(1.0), &mut world, 1.0 / 60.0, 30);
+            let y = body_pos(&world, rb).y;
+            assert_eq!(y < 0.0, ccd, "ccd={ccd}, y = {y}");
+        }
+    }
+
+    /// A dynamic box drifting along +x at `speed`, in a gravity-free world.
+    fn drifting_box(speed: f32) -> (World, Entity, BodyHandle) {
+        let mut physics = PhysicsWorld::new(Vec2::ZERO);
+        let (rb, col) = physics.add_dynamic_box(Vec2::ZERO, 0.5, 0.5, true);
+        physics
+            .rigid_body_mut(rb)
+            .unwrap()
+            .set_linvel(rapier2d::prelude::Vector::new(speed, 0.0), true);
+        let mut world = World::new();
+        world.insert_resource(physics);
+        let e = spawn_body(&mut world, rb, col);
+        (world, e, rb)
+    }
+
+    fn shown_x(world: &World, e: Entity) -> f32 {
+        world.get::<Transform>(e).unwrap().position.x
+    }
+
+    #[test]
+    fn displayed_position_advances_every_frame_at_120hz() {
+        let (mut world, e, _) = drifting_box(6.0);
+        let mut system = PhysicsSystem::new(1.0);
+        run_frames(&mut system, &mut world, 1.0 / 120.0, 2); // one step of history
+        let mut last = shown_x(&world, e);
+        for frame in 0..20 {
+            system.run(&mut world, 1.0 / 120.0);
+            let x = shown_x(&world, e);
+            assert!(
+                (x - last - 0.05).abs() < 1e-3,
+                "frame {frame}: {last} -> {x}"
+            );
+            last = x;
+        }
+    }
+
+    #[test]
+    fn a_teleported_body_is_shown_where_it_was_put() {
+        let (mut world, e, rb) = drifting_box(6.0);
+        let mut system = PhysicsSystem::new(1.0);
+        run_frames(&mut system, &mut world, 1.0 / 120.0, 5);
+        world
+            .resource_mut::<PhysicsWorld>()
+            .unwrap()
+            .rigid_body_mut(rb)
+            .unwrap()
+            .set_translation(rapier2d::prelude::Vector::new(100.0, 0.0), true);
+        system.run(&mut world, 0.001); // no step this frame
+        assert_eq!(shown_x(&world, e), 100.0);
+    }
+
+    #[test]
+    fn character_movement_is_not_lost_on_frames_without_a_step() {
+        let mut physics = PhysicsWorld::new(Vec2::ZERO);
+        let (rb, col) = physics.add_kinematic_box(Vec2::ZERO, 0.5, 0.5);
+        let mut world = World::new();
+        world.insert_resource(physics);
+        let e = spawn_body(&mut world, rb, col);
+        let mut controller = crate::physics::character::CharacterController::new();
+        let mut system = PhysicsSystem::new(1.0);
+        for frame in 1..=20 {
+            world
+                .resource_mut::<PhysicsWorld>()
+                .unwrap()
+                .move_character(
+                    &mut controller,
+                    rb,
+                    col,
+                    Vec2::new(0.1, 0.0),
+                    1.0 / 120.0,
+                    1.0,
+                );
+            system.run(&mut world, 1.0 / 120.0);
+            let x = shown_x(&world, e);
+            assert!((x - 0.1 * frame as f32).abs() < 1e-4, "frame {frame}: {x}");
+        }
+    }
+
+    #[test]
+    fn a_hitch_is_capped_and_the_backlog_dropped() {
+        let (mut world, _, rb) = drifting_box(6.0);
+        world.insert_resource(PhysicsTimestep {
+            fixed_dt: 1.0 / 60.0,
+            max_substeps: 2,
+        });
+        let mut system = PhysicsSystem::new(1.0);
+        system.run(&mut world, 1.0);
+        assert!((body_pos(&world, rb).x - 0.2).abs() < 1e-4);
+        system.run(&mut world, 0.001);
+        assert!((body_pos(&world, rb).x - 0.2).abs() < 1e-4, "no catch-up");
+    }
+
+    #[test]
+    fn a_frame_without_a_step_reports_no_stopped() {
+        let mut physics = PhysicsWorld::new(Vec2::ZERO);
+        let (rb1, col1) = physics.add_dynamic_box(Vec2::ZERO, 0.5, 0.5, false);
+        let (rb2, col2) = physics.add_dynamic_box(Vec2::new(0.9, 0.0), 0.5, 0.5, false);
+        let mut world = World::new();
+        world.insert_resource(physics);
+        world.insert_resource(Events::<CollisionEvent>::default());
+        spawn_body(&mut world, rb1, col1);
+        spawn_body(&mut world, rb2, col2);
+        let mut system = PhysicsSystem::new(1.0);
+        system.run(&mut world, 1.0 / 60.0);
+        assert_eq!(drain::<CollisionEvent>(&mut world).len(), 1);
+        system.run(&mut world, 0.001);
+        assert!(drain::<CollisionEvent>(&mut world).is_empty());
+    }
+
+    #[test]
+    fn contacts_that_start_and_end_within_one_frame_are_reported() {
+        for sensor in [true, false] {
+            let mut physics = PhysicsWorld::new(Vec2::ZERO);
+            let (zone, zone_col) = if sensor {
+                physics.add_sensor_box(Vec2::ZERO, 0.25, 0.25)
+            } else {
+                physics.add_static_box(Vec2::ZERO, 0.25, 0.25)
+            };
+            // Passes the zone (x) while only grazing it (y), so a solid one does not stop it.
+            let y = if sensor { 0.0 } else { 0.3495 };
+            let (rb, col) = physics.add_dynamic_box(Vec2::new(-1.2, y), 0.1, 0.1, true);
+            physics
+                .rigid_body_mut(rb)
+                .unwrap()
+                .set_linvel(rapier2d::prelude::Vector::new(24.0, 0.0), true);
+            let mut world = World::new();
+            world.insert_resource(physics);
+            world.insert_resource(Events::<CollisionEvent>::default());
+            world.insert_resource(Events::<TriggerEvent>::default());
+            let a = spawn_body(&mut world, zone, zone_col);
+            let b = spawn_body(&mut world, rb, col);
+            PhysicsSystem::new(1.0).run(&mut world, 0.1);
+            if sensor {
+                assert_eq!(
+                    drain::<TriggerEvent>(&mut world),
+                    vec![TriggerEvent::Entered(a, b), TriggerEvent::Exited(a, b)]
+                );
+            } else {
+                assert_eq!(
+                    drain::<CollisionEvent>(&mut world),
+                    vec![CollisionEvent::Started(a, b), CollisionEvent::Stopped(a, b)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_hitch_frame_advances_like_six_frames() {
+        let (mut hitch, _, rb_h) = drifting_box(6.0);
+        PhysicsSystem::new(1.0).run(&mut hitch, 0.1);
+        let (mut smooth, _, rb_s) = drifting_box(6.0);
+        run_frames(&mut PhysicsSystem::new(1.0), &mut smooth, 1.0 / 60.0, 6);
+        let (h, s) = (body_pos(&hitch, rb_h).x, body_pos(&smooth, rb_s).x);
+        assert!((h - s).abs() < 1e-4, "hitch {h} vs smooth {s}");
+    }
+
+    #[test]
+    fn a_tiny_fixed_dt_does_not_step_on_a_zero_frame() {
+        let (mut world, _, rb) = drifting_box(6.0);
+        world.insert_resource(PhysicsTimestep {
+            fixed_dt: 1e-9,
+            max_substeps: 5,
+        });
+        PhysicsSystem::new(1.0).run(&mut world, 0.0);
+        assert_eq!(body_pos(&world, rb).x, 0.0);
+    }
+
+    /// A kinematic box at the origin, moved in pixels (ppu 32) through `move_character`.
+    fn walker() -> (World, BodyHandle, crate::physics::world::ColliderHandle) {
+        let mut physics = PhysicsWorld::new(Vec2::ZERO);
+        let (rb, col) = physics.add_kinematic_box(Vec2::ZERO, 0.4, 0.4);
+        let mut world = World::new();
+        world.insert_resource(physics);
+        spawn_body(&mut world, rb, col);
+        (world, rb, col)
+    }
+
+    fn push(
+        world: &mut World,
+        controller: &mut crate::physics::character::CharacterController,
+        rb: BodyHandle,
+        col: crate::physics::world::ColliderHandle,
+        x_px: f32,
+    ) {
+        world
+            .resource_mut::<PhysicsWorld>()
+            .unwrap()
+            .move_character(controller, rb, col, Vec2::new(x_px, 0.0), 1.0 / 120.0, 32.0);
+    }
+
+    #[test]
+    fn a_second_move_in_the_same_frame_replaces_the_first() {
+        let (mut world, rb, col) = walker();
+        let mut c = crate::physics::character::CharacterController::new();
+        c.drop_timer = 1.0;
+        push(&mut world, &mut c, rb, col, 10.0);
+        push(&mut world, &mut c, rb, col, 3.0);
+        assert!(
+            (c.drop_timer - (1.0 - 1.0 / 120.0)).abs() < 1e-6,
+            "{}",
+            c.drop_timer
+        );
+        PhysicsSystem::new(32.0).run(&mut world, 1.0 / 60.0);
+        assert!((body_pos(&world, rb).x * 32.0 - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn moves_from_earlier_frames_without_a_step_add_up() {
+        let (mut world, rb, col) = walker();
+        let mut c = crate::physics::character::CharacterController::new();
+        let mut system = PhysicsSystem::new(32.0);
+        push(&mut world, &mut c, rb, col, 10.0);
+        system.run(&mut world, 1.0 / 120.0);
+        push(&mut world, &mut c, rb, col, 3.0);
+        system.run(&mut world, 1.0 / 120.0);
+        assert!((body_pos(&world, rb).x * 32.0 - 13.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_despawn_is_reported_on_a_frame_without_a_step() {
+        let mut physics = PhysicsWorld::new(Vec2::ZERO);
+        let (rb1, col1) = physics.add_dynamic_box(Vec2::ZERO, 0.5, 0.5, false);
+        let (rb2, col2) = physics.add_dynamic_box(Vec2::new(0.9, 0.0), 0.5, 0.5, false);
+        let mut world = World::new();
+        world.insert_resource(physics);
+        world.insert_resource(Events::<CollisionEvent>::default());
+        let a = spawn_body(&mut world, rb1, col1);
+        let b = spawn_body(&mut world, rb2, col2);
+        let mut system = PhysicsSystem::new(1.0);
+        system.run(&mut world, 1.0 / 60.0);
+        drain::<CollisionEvent>(&mut world);
+        crate::physics::despawn_with_body(&mut world, b);
+        system.run(&mut world, 0.001);
+        assert_eq!(
+            drain::<CollisionEvent>(&mut world),
+            vec![CollisionEvent::Stopped(a, b)]
+        );
+    }
+
+    #[test]
+    fn a_capped_frame_keeps_the_fraction_of_a_step() {
+        let (mut world, _, rb) = drifting_box(6.0);
+        world.insert_resource(PhysicsTimestep {
+            fixed_dt: 1.0 / 60.0,
+            max_substeps: 2,
+        });
+        let mut system = PhysicsSystem::new(1.0);
+        system.run(&mut world, 10.75 / 60.0); // 2 run, 8 dropped, 0.75 kept
+        system.run(&mut world, 0.5 / 60.0);
+        assert!((body_pos(&world, rb).x - 0.3).abs() < 1e-4);
     }
 }
