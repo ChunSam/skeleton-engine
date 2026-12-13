@@ -210,12 +210,18 @@ impl App {
         // framework claims them. macOS uses the GameController backend (`input::gamepad_macos`,
         // polled in `about_to_wait`) instead, so gilrs is left uninitialized there.
         #[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
-        let gilrs = gilrs::Gilrs::new().ok();
+        let gilrs = crate::input::new_gilrs();
         #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
         let gilrs: Option<gilrs::Gilrs> = None;
         let mut world = World::new();
         Self::insert_core_resources(&mut world);
         Self::register_core_component_metadata(&mut world);
+
+        // Pads plugged in before start get no `Connected` event, so give them slots now.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(state) = world.resource_mut::<GamepadState>() {
+            state.seed_pads(crate::input::startup_pads(gilrs.as_ref()));
+        }
 
         // EditorState::new() (native) registers default component removers; wasm only
         // has Default (no native-only fields).
@@ -376,6 +382,9 @@ impl App {
         // itself; that is a deliberate act, unlike the previous silent drop.
         app.register_persistent::<crate::asset::AssetServer>();
         app.register_persistent::<crate::scripting::ScriptRegistry>();
+        // Connected devices and their slots: `gilrs` never re-announces a pad, so a reset would
+        // leave it dead for the rest of the session.
+        app.register_persistent::<GamepadState>();
 
         app
     }
@@ -733,6 +742,29 @@ mod tests {
             "Audio is not registered as persistent — a scene reset drops the output device, so \
              audio dies silently and an Audio-clocked game stops taking turns"
         );
+    }
+
+    /// Seeded by `App::new`, then carried through a reset with its slot, device id and held
+    /// buttons — `gilrs` announces a pad once, so a dropped slot would leave it dead.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_pad_present_at_startup_keeps_its_slot_through_a_scene_reset() {
+        use crate::input::{GamepadButton, TEST_STARTUP_PADS};
+        TEST_STARTUP_PADS.with(|p| *p.borrow_mut() = vec![41, 42]);
+        let mut app = App::new();
+        TEST_STARTUP_PADS.with(|p| p.borrow_mut().clear());
+        let held = [(GamepadButton::South, true)];
+        let pads = app.world.resource_mut::<GamepadState>().expect("core");
+        assert!(pads.is_connected(0) && pads.is_connected(1), "not seeded");
+        pads.apply_pad_snapshot(42, &held, &[]);
+        pads.flush();
+
+        app.reload_scene();
+
+        let pads = app.world.resource_mut::<GamepadState>().expect("core");
+        pads.apply_pad_snapshot(42, &held, &[]);
+        assert!(pads.is_pressed(1, GamepadButton::South));
+        assert!(!pads.just_pressed(1, GamepadButton::South), "fake press");
     }
 
     /// The trap the `SceneCmd::Replace` warning exists for. A system registered on the `App`
