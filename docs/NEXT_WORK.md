@@ -322,6 +322,14 @@ re-upload paths. Hot-reload failure filtering is covered as a pure function, not
 watcher. The backlog rows below closed in v0.167.0, bar the image
 path-alias row added then. Also left: a `u64` above `i64::MAX` cannot migrate, and the editor's
 duplicate / paste / undo-of-delete still omit a component that fails to serialize.
+**DONE v0.169.0** — both: such an integer migrates as a marker map, read back only by an integer
+target (tests `versioned_large_u64_survives_migration`,
+`versioned_user_map_resembling_the_u64_marker_survives_migration`), and entity copy, duplicate,
+delete and component copy now refuse with a toast; delete is all or nothing (tests
+`a_component_that_fails_to_serialize_blocks_copy_duplicate_and_delete`,
+`a_multi_delete_serializes_once_and_is_all_or_nothing`,
+`a_duplicate_that_cannot_be_recorded_is_cancelled`,
+`a_failed_component_copy_empties_the_clipboard_and_toasts`).
 
 **Fix now — wrong behaviour (11)**
 
@@ -349,7 +357,7 @@ duplicate / paste / undo-of-delete still omit a component that fails to serializ
 | ~~**Native async-loaded images never get a watcher**, so they stay stale after edits.~~ **DONE v0.167.0** — watched on completion, like a synchronous load. Test `an_async_loaded_image_hot_reloads_after_an_edit` | `src/asset/async_loading.rs:89` | Unit test with a real watcher and a wall-clock deadline |
 | ~~**One file registered under two names reloads only one of them**; a dirty data-table alias can also block the clean one.~~ **DONE v0.167.0** — both registries reload every name on the file; a dirty table keeps its edits without blocking the others. Test `reload_path_updates_every_clean_alias, reload_path_updates_every_name_bound_to_the_file` | `src/data_table.rs:348`, `src/ron_registry.rs:105` | Unit test: both clean aliases update, dirty values kept |
 | ~~**A component serializer error becomes silent omission**, so a scene save succeeds while deleting that component's persisted data.~~ **DONE v0.167.0** — scene and prefab saves fail and leave the file as it was (`try_serialize_entity`). Duplicate, paste and undo-of-delete still use the omitting `serialize_entity`. Test `a_component_that_fails_to_serialize_fails_the_save` | `src/serde_registry.rs:125` | Unit test with a fallible serializer: save must fail without data loss |
-| **Several logical paths to one image file overwrite each other's watch mapping.** The resolved→logical map holds one logical key per file, so only that handle reloads after an edit. Predates v0.167.0 (synchronous loads too). | `src/asset/image_loading.rs:117-122` | Unit test: load a file that exists only under the asset root as `hero.png` and `./hero.png` → edit → both handles update |
+| ~~**Several logical paths to one image file overwrite each other's watch mapping.** The resolved→logical map holds one logical key per file, so only that handle reloads after an edit. Predates v0.167.0 (synchronous loads too).~~ **DONE v0.169.0** — the map holds every logical key per file and a file is watched once (a failed watch is retried; test `a_failed_watch_is_retried_when_the_image_loads`). Test `an_edit_reloads_every_logical_path_of_one_file` | `src/asset/image_loading.rs:117-122` | Unit test: load a file that exists only under the asset root as `hero.png` and `./hero.png` → edit → both handles update |
 
 No efficiency claims were made.
 
@@ -412,7 +420,7 @@ rebuild per device — documented on `RenderPlugin`, not enforced.
 | **(UNMEASURED)** Each frame builds a timing `Vec` and replaces system-name strings in profiling. | `src/app/schedule.rs:425`, `src/resources/profiling.rs:109` | Warmed allocation-counting test (`alloc-measure`) |
 | **(UNMEASURED)** Hierarchy scratch clears child vectors but never drops dead parent keys; spawn/despawn churn grows it. | `src/hierarchy.rs:345` | Unit test: bounded entries under churn |
 | **(UNMEASURED)** `step_headless` never drains frame draw queues; long offline runs accumulate stale commands. | `src/app/schedule.rs:175` | Unit test on queue lengths after repeated steps |
-| **GPU particles advance on unscaled `last_dt`**, so they keep moving under `TimeScale(0)` or editor pause. Freeze semantics need deciding first. | `src/app/render/frame.rs:549` | GPU job comparing particle state across paused frames |
+| ~~**GPU particles advance on unscaled `last_dt`**, so they keep moving under `TimeScale(0)` or editor pause. Freeze semantics need deciding first.~~ **DONE v0.169.0** — decided: they follow the game clock (`TimeScale`, editor pause); a zero-`dt` frame emits nothing, on the CPU path too, and a `ParticleBurst` waits for the next moving frame (tests `a_zero_dt_frame_spawns_nothing`, `a_burst_waits_for_time_to_move`). Tests `render_stage_dt_follows_time_scale_and_pause`, `a_zero_dt_frame_emits_nothing`; the hand-off into the compute pass needs a GPU and is not tested | `src/app/render/frame.rs:549` | GPU job comparing particle state across paused frames |
 
 ### Fix-now closed in v0.161.0 — the 2026-12-08 network review (group 3)
 
@@ -444,14 +452,14 @@ Native name resolution is still unbounded (std offers no timeout for it).
 | ~~**`max_message_bytes` is checked after the whole message is received.** tungstenite runs with its defaults (64 MiB message, 16 MiB frame), so the 64 KiB limit does not bound allocation. **(UNMEASURED)**~~ **DONE v0.161.0** — `WebSocketConfig` caps message and frame at `max_message_bytes`; test `an_oversized_message_is_refused_from_its_header` sends an 8 MiB header with no payload | `src/network/native.rs:46, 135` | Unit test with `connect_with_config` + `WebSocketConfig`: an oversized frame is refused |
 | ~~**wasm copies the whole payload into linear memory before the size check** (`as_string()`, `Uint8Array::to_vec()`), and the browser has no receive cap — one 1 GB message can abort the page. Check `byteLength` / string length first.~~ **DONE v0.161.0** — `JsString::length` / `ArrayBuffer::byte_length` checked before the copy, then the socket closes; `wasm_failpaths` check 3 (1 MiB text and binary vs a 4 KiB limit, each socket must close) | `src/network/wasm_impl.rs:106, 124-126` | Browser job: large-message smoke in `wasm-smokes` |
 
-**Backlog (6) — four closed in v0.161.0; open: wasm `Drop` event order, `poll()` allocation**
+**Backlog (6) — four closed in v0.161.0; open: `poll()` allocation**
 
 | Item | Where | What settles it |
 |---|---|---|
 | ~~**wasm `try_send_*` reports success on a `CLOSING`/`CLOSED` socket** (the browser drops it silently per spec); native returns `false` after the thread ends. cfg drift.~~ **DONE v0.161.0** — returns `false` unless `OPEN`; check 3 sends on the closed socket | `src/network/wasm_impl.rs:242, 266` | Browser job |
 | ~~**A dead thread is logged as "send queue full"**, misnaming the cause (log only).~~ **DONE v0.161.0** — logs "connection closed" for a disconnected channel (log text only, no test) | `src/network/native.rs:218, 229` | Unit test on `try_send` after the thread ends |
 | ~~**`disconnect()` while `CONNECTING` (wasm) drops the `pending` queue with no signal**, so a lost join message is invisible.~~ **DONE v0.161.0** — logs how many queued messages were dropped (log only, no browser test) | `src/network/wasm_impl.rs:269-273` | Browser job |
-| **wasm `Drop` sends no `Disconnected`**; native does, though nobody can receive it. Documented, but event order on reconnect differs by platform. | `src/network/wasm_impl.rs:302-313` | Read against the doc, or a browser job |
+| ~~**wasm `Drop` sends no `Disconnected`**; native does, though nobody can receive it. Documented, but event order on reconnect differs by platform.~~ **DONE v0.169.0** — no behaviour difference to fix: anything native queues on drop (`Disconnected` on a normal close, only `Error` on a failed connect) only the dropped client could read. Both `Drop` docs now say so (read, no browser run) | `src/network/wasm_impl.rs:302-313` | Read against the doc, or a browser job |
 | ~~**A NaN stamp passes `t <= back.t`** and breaks ordering (no hang). Not reachable with the example's clock.~~ **DONE v0.161.0** — non-finite stamps are ignored; test `snapshot_buffer_ignores_a_non_finite_stamp` | `src/network/snapshot.rs:71` | Unit test |
 | **(UNMEASURED)** `poll()` builds a new `Vec` via `drain(..).collect()` on frames with events. | `src/network/system.rs:33`, `native.rs:276` | Allocation-counting test (`alloc-measure`) |
 

@@ -4,6 +4,9 @@
 //! before the payload text is parsed, every variant is rewritten into a one-entry map,
 //! `{"$variant:Closed":(reopen_day:3)}`, and [`EnumValue`] turns that map back into a variant
 //! when the migrated tree is deserialized.
+//!
+//! `ron::Number` also stops at `i64::MAX` (a larger integer parses as a lossy float), so such an
+//! integer travels the same way, as `{"$u64:18446744073709551615":()}`.
 
 use ron::Value;
 use serde::de::{
@@ -13,6 +16,9 @@ use serde::de::{
 
 /// Key prefix of the one-entry map that stands for an enum variant.
 const VARIANT_PREFIX: &str = "$variant:";
+
+/// Key prefix of the one-entry map that stands for an integer above `i64::MAX`.
+const BIG_UINT_PREFIX: &str = "$u64:";
 
 /// Recursion limit for parsing marked text: each enum adds a marker map around its body, so the
 /// default of 128 would refuse a save that loads directly. Still bounded, to protect the stack
@@ -85,7 +91,12 @@ fn mark_variants(text: &str) -> String {
                 {
                     i += 1;
                 }
-                out.push_str(&text[start..i]);
+                let number = &text[start..i];
+                if number.parse::<i64>().is_err() && number.parse::<u64>().is_ok() {
+                    out.push_str(&format!("{{\"{BIG_UINT_PREFIX}{number}\":()}}"));
+                } else {
+                    out.push_str(number);
+                }
             }
             _ if b.is_ascii_alphabetic() || b == b'_' || !b.is_ascii() => {
                 // `r#name` is how ron writes a name that is not a plain identifier.
@@ -181,7 +192,10 @@ struct EnumValue(Value);
 macro_rules! delegate_integers {
     ($($method:ident)*) => {$(
         fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ron::Error> {
-            self.0.$method(visitor)
+            match big_uint(&self.0) {
+                Some(n) => visitor.visit_u64(n),
+                None => self.0.$method(visitor),
+            }
         }
     )*};
 }
@@ -238,6 +252,22 @@ impl<'de> Deserializer<'de> for EnumValue {
             Some((name, body)) => visitor.visit_enum(Variant { name, body }),
             None => Err(ron::Error::custom("expected an enum variant")),
         }
+    }
+}
+
+/// The integer a [`BIG_UINT_PREFIX`] marker map stands for: one entry, a `()` value and a number
+/// above `i64::MAX`. Only an integer target asks, so a map read as a map stays one.
+fn big_uint(value: &Value) -> Option<u64> {
+    match value {
+        Value::Map(map) if map.len() == 1 => match map.iter().next()? {
+            (Value::String(k), Value::Unit) => k
+                .strip_prefix(BIG_UINT_PREFIX)?
+                .parse()
+                .ok()
+                .filter(|&n| n > i64::MAX as u64),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

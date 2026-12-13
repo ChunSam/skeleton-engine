@@ -542,7 +542,7 @@ impl App {
                 let new_particles = crate::gpu_particle::collect_new_particles(
                     &mut self.world,
                     capacity,
-                    self.last_dt,
+                    self.last_scene_dt,
                     &mut frame_cursor,
                 );
                 gpr.set_frame_cursor(frame_cursor);
@@ -563,10 +563,10 @@ impl App {
                 // particles it spawned earlier are still alive and must keep moving and drawing.
                 // That is what `has_live_particles` bounds.
                 if has_emitters || gpr.has_live_particles() {
-                    gpr.dispatch_compute(&mut enc, &gpu.queue, self.last_dt);
+                    gpr.dispatch_compute(&mut enc, &gpu.queue, self.last_scene_dt);
                     // Same dt as the dispatch, immediately after it: the shader decrements each
                     // particle's `life` by exactly this much, so the CPU-side bound tracks it.
-                    gpr.advance_lifetimes(self.last_dt);
+                    gpr.advance_lifetimes(self.last_scene_dt);
                     gpr.render(
                         &gpu.queue,
                         render_view,
@@ -824,7 +824,6 @@ impl App {
             log::debug!("frame gap {:.1}ms (drag/stall?)", dt * 1000.0);
         }
         self.last_frame = Some(now);
-        self.last_dt = dt;
 
         self.update(dt);
 

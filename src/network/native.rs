@@ -519,7 +519,11 @@ fn send_failure<T>(e: &std::sync::mpsc::TrySendError<T>) -> &'static str {
 /// Signals the background thread to close the socket when the [`NetworkClient`] is dropped.
 ///
 /// The thread checks `close_requested` each loop iteration and exits cleanly (calling
-/// `socket.close()`). This prevents the background thread from outliving the resource.
+/// `socket.close()`). This only requests the exit: the thread is not joined and may outlive the resource.
+///
+/// A `Disconnected` the thread may queue on a normal close (a refused or failed connect queues
+/// only `Error`) is unobservable: events are read through the client.
+/// To observe the close, call [`disconnect`](NetworkClient::disconnect) and keep the client.
 impl Drop for NetworkClient {
     fn drop(&mut self) {
         self.close_requested.store(true, Ordering::Release);

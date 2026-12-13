@@ -4,6 +4,29 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.169.0
+
+### Pause-aware particles, editor copies that cannot lose data, and the last group-1 leftovers
+
+- **GPU particles follow `TimeScale` and the editor pause.** They used the unscaled frame dt, so
+  they kept flying under `TimeScale(0)`. Emission and simulation now get the same scaled dt as CPU
+  particles. A zero-dt frame emits nothing on either path — an infinite `spawn_rate` used to spawn
+  1,024 at once while paused — and a one-shot `ParticleBurst` waits for time to move, then fires
+  once.
+- **Editor copy, duplicate and delete refuse an entity whose component cannot be serialized**,
+  with a toast, instead of silently dropping that component (v0.167.0 fixed saves; these paths
+  still omitted it). A multi-selection is all or nothing, serialized once; a duplicate that cannot
+  be recorded for redo is removed again, physics body included; a failed single-component copy
+  empties the clipboard.
+- **A `u64` above `i64::MAX` survives save migration**, as a `{"$u64:<n>": ()}` marker map that
+  `SaveMigrator` steps see (documented there, with its limits: an untagged enum or `ron::Value`
+  field gets the map).
+- **Every logical path to one image file reloads on an edit**, with one watch per file; a watch
+  that failed to register is retried when the image loads.
+- Network `Drop` docs: a dropped client's `Disconnected` (native) cannot be observed by the game on
+  either platform, so the wasm behaviour is not a difference; native `Drop` only requests the
+  thread to stop.
+
 ## 0.168.0
 
 ### Physics: fixed timestep with interpolation, CCD, tiles painted over characters

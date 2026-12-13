@@ -159,12 +159,12 @@ fn logical_for_changed_translates_a_resolved_path_back_to_the_logical_key() {
     let logical: Arc<str> = "assets/data/items.ron".into();
     server
         .watched_resolved_to_logical
-        .insert(Arc::clone(&resolved_key), Arc::clone(&logical));
+        .insert(Arc::clone(&resolved_key), vec![Arc::clone(&logical)]);
 
     // A change on the resolved file dispatches under the logical key.
     assert_eq!(
         server.logical_for_changed(resolved),
-        logical,
+        vec![logical],
         "a mapped resolved path must translate to its logical dispatch key"
     );
 
@@ -173,7 +173,7 @@ fn logical_for_changed_translates_a_resolved_path_back_to_the_logical_key() {
     let unmapped = std::path::Path::new("some/unwatched/path.ron");
     assert_eq!(
         server.logical_for_changed(unmapped),
-        asset_key(unmapped),
+        vec![asset_key(unmapped)],
         "an unmapped path must fall back to asset_key(path)"
     );
 }
@@ -206,7 +206,7 @@ fn watch_path_registers_a_resolved_to_logical_map_entry() {
     let logical_key = asset_key(std::path::Path::new(&logical));
     assert_eq!(
         server.watched_resolved_to_logical.get(&resolved_key),
-        Some(&logical_key),
+        Some(&vec![logical_key]),
         "watch_path must register a resolved→logical entry"
     );
 
@@ -589,4 +589,86 @@ fn an_async_loaded_image_hot_reloads_after_an_edit() {
     std::fs::remove_dir_all(&dir).ok();
 
     assert_eq!(width, 2, "the edit never reached the async-loaded image");
+}
+
+/// Two spellings of one file under the asset root are two handles, and an edit reaches both.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_edit_reloads_every_logical_path_of_one_file() {
+    use std::time::{Duration, Instant};
+
+    // Next to the test executable: the default root search finds it, the working directory
+    // does not, so the two spellings keep separate cache keys.
+    let exe = std::env::current_exe().unwrap();
+    let name = format!("alias-watch-{}", std::process::id());
+    let dir = exe.parent().unwrap().join(&name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hero.png");
+    std::fs::write(&path, png_bytes(1, 1)).unwrap();
+
+    let mut server = AssetServer::new();
+    let a = server.load_image(format!("{name}/hero.png"));
+    let b = server.load_image(format!("./{name}/hero.png"));
+    assert_ne!(
+        a.path(),
+        b.path(),
+        "the two spellings must be distinct keys"
+    );
+    let widths = |s: &AssetServer| [&a, &b].map(|h| s.get_image(h).map_or(0, |i| i.width));
+    assert_eq!(widths(&server), [1, 1]);
+
+    // Rewrite until the watcher delivers: an OS watcher may not be armed for the first write.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut next_write = Instant::now();
+    while widths(&server) != [2, 2] && Instant::now() < deadline {
+        if Instant::now() >= next_write {
+            std::fs::write(&path, png_bytes(2, 2)).unwrap();
+            next_write = Instant::now() + Duration::from_millis(500);
+        }
+        server.poll_reloads();
+        std::thread::yield_now();
+    }
+    let after = widths(&server);
+    std::fs::remove_dir_all(&dir).ok();
+
+    assert_eq!(after, [2, 2], "an alias kept the old image");
+}
+
+/// A watch that failed (the file did not exist yet) must not block the one made once it does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_watch_is_retried_when_the_image_loads() {
+    use std::time::{Duration, Instant};
+
+    let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let dir = exe
+        .parent()
+        .unwrap()
+        .join(format!("late-watch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hero.png");
+    let _ = std::fs::remove_file(&path);
+    let logical = path.to_string_lossy().to_string();
+
+    let mut server = AssetServer::new();
+    server.watch_path(&logical);
+    std::fs::write(&path, png_bytes(1, 1)).unwrap();
+    let handle = server.load_image(&logical);
+    let width = |s: &AssetServer| s.get_image(&handle).map_or(0, |i| i.width);
+    assert_eq!(width(&server), 1);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut next_write = Instant::now();
+    while width(&server) != 2 && Instant::now() < deadline {
+        if Instant::now() >= next_write {
+            std::fs::write(&path, png_bytes(2, 2)).unwrap();
+            next_write = Instant::now() + Duration::from_millis(500);
+        }
+        server.poll_reloads();
+        std::thread::yield_now();
+    }
+    let after = width(&server);
+    std::fs::remove_dir_all(&dir).ok();
+
+    assert_eq!(after, 2, "the edit never reached the image");
 }

@@ -2,9 +2,6 @@ use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::Arc;
 
-#[cfg(not(target_arch = "wasm32"))]
-use notify::{RecursiveMode, Watcher};
-
 #[cfg(target_arch = "wasm32")]
 use super::async_loading::spawn_image_fetch_wasm;
 use super::{
@@ -112,14 +109,10 @@ impl AssetServer {
             return;
         }
         // Watch the resolved file (the one that exists under the asset root), and map its key
-        // back to the logical image key so a change reloads under `path_to_id`'s key. In a
+        // back to the logical image keys so a change reloads under `path_to_id`'s keys. In a
         // packaged / foreign-cwd layout the logical path is not watchable; the resolved one is.
         let resolved = crate::asset_path::resolve(&**key);
-        if let Some(ref mut w) = self._watcher {
-            let _ = w.watch(&resolved, RecursiveMode::NonRecursive);
-        }
-        self.watched_resolved_to_logical
-            .insert(asset_key(&resolved), Arc::clone(key));
+        self.watch_file(&resolved, key);
     }
 
     /// Registers an image already in memory under `key`, returning a handle — **no file is read**.

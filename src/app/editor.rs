@@ -55,6 +55,4 @@ pub(super) use state::{apply_f1, apply_f2, EditorMode, EntitySortMode, Inspector
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::app) use history::{EditorCmd, EditorHistory};
 #[cfg(not(target_arch = "wasm32"))]
-pub(in crate::app) use prefab::entity_to_def;
-#[cfg(not(target_arch = "wasm32"))]
 pub(in crate::app) use util::{entity_matches_filter, snap_to_grid};

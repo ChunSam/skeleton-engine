@@ -1021,3 +1021,49 @@ fn a_write_that_fails_part_way_never_reaches_the_target() {
     );
     assert!(!leftover, "the partial staging file must be removed");
 }
+
+/// A `u64` above `i64::MAX` survives a migration (`ron::Value` alone turns it into a float).
+#[test]
+fn versioned_large_u64_survives_migration() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Big {
+        top: u64,
+        edge: u64,
+        list: Vec<u64>,
+        maybe: Option<u64>,
+        keyed: std::collections::BTreeMap<u64, u8>,
+        low: i64,
+        float: f64,
+    }
+    let dir = unique_test_dir();
+    let path = dir.join("big_u64.save");
+    let original = Big {
+        top: u64::MAX,
+        edge: i64::MAX as u64 + 1,
+        list: vec![0, u64::MAX - 1],
+        maybe: Some(u64::MAX),
+        keyed: [(u64::MAX, 1)].into(),
+        low: i64::MIN,
+        float: 1e19,
+    };
+    save_versioned(&path, 0, &original).unwrap();
+    let migrator = SaveMigrator::new().step(0, |v| v);
+    let loaded: Result<Big, _> = load_migrated(&path, &migrator);
+    fs::remove_dir_all(&dir).ok();
+    assert_eq!(original, loaded.unwrap());
+}
+
+/// A game's own map whose key merely looks like the big-integer marker stays a map.
+#[test]
+fn versioned_user_map_resembling_the_u64_marker_survives_migration() {
+    let dir = unique_test_dir();
+    let path = dir.join("marker_map.save");
+    let original: std::collections::BTreeMap<String, String> =
+        [("$u64:42".to_string(), "hello".to_string())].into();
+    save_versioned(&path, 0, &original).unwrap();
+    let migrator = SaveMigrator::new().step(0, |v| v);
+    let loaded: Result<std::collections::BTreeMap<String, String>, _> =
+        load_migrated(&path, &migrator);
+    fs::remove_dir_all(&dir).ok();
+    assert_eq!(original, loaded.unwrap());
+}

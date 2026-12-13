@@ -131,7 +131,9 @@ pub struct App {
     gpu: Option<GpuContext>,
     render: RenderState,
     last_frame: Option<Instant>,
-    last_dt: f32,
+    /// The `dt` scene systems got in the last [`update`](Self::update): scaled by `TimeScale`,
+    /// `0.0` while the editor is paused. The render stage advances GPU particles by it.
+    last_scene_dt: f32,
     /// Next scheduled frame time. The native event loop uses `ControlFlow::WaitUntil`
     /// to sleep until this instant, requesting a redraw when it is due. This yields the
     /// macOS main run loop idle time between frames (smooth window drag + prompt input)
@@ -243,7 +245,7 @@ impl App {
             gpu: None,
             render: RenderState::new(),
             last_frame: None,
-            last_dt: 1.0 / 60.0,
+            last_scene_dt: 0.0,
             #[cfg(not(target_arch = "wasm32"))]
             next_frame: None,
             #[cfg(not(target_arch = "wasm32"))]

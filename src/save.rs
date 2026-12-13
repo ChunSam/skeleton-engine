@@ -572,6 +572,15 @@ const ENVELOPE_FORMAT_TEXT: u32 = 1;
 /// `true` / `false` as `Value::Bool`, and unit `NaN` / `inf` as `Value::Number`. The final load
 /// turns them back into variants when the target type is an enum.
 ///
+/// # Integers above `i64::MAX`
+///
+/// `ron::Value` has no such integers either, so a step sees one as the one-entry map
+/// `{"$u64:<digits>": ()}`, wherever it sits (a `u64` field, element, or map key). A step that
+/// leaves it alone leaves the number intact. It is read back as a number only where the target
+/// type asks for an integer; a map target keeps it as a map. Limits: an untagged, internally
+/// tagged or flattened type, or a `ron::Value` field, receives the map; and an integer target
+/// cannot tell your own map of exactly that shape from the number.
+///
 /// Saves written before 0.116 never held variant names, so none appear.
 /// A limitation: a one-entry map of your own whose string key starts with `$variant:` cannot be
 /// told apart from an enum variant in a step.

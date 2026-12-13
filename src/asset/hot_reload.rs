@@ -40,13 +40,14 @@ impl AssetServer {
                 // The watcher fires on the *resolved* file; translate it back to the *logical*
                 // key the caches and registries stored, so a change under an asset root
                 // (packaged / foreign-cwd layout) dispatches under the key they can match.
-                let key = self.logical_for_changed(&path);
-                let key_str = key.to_string();
-                let is_known = self.path_to_id.contains_key(&key)
-                    || self.watched_paths.contains(&key)
-                    || self.atlas_path_to_id.contains_key(&key);
-                if is_known && !seen.contains(&key_str) {
-                    seen.push(key_str);
+                for key in self.logical_for_changed(&path) {
+                    let key_str = key.to_string();
+                    let is_known = self.path_to_id.contains_key(&key)
+                        || self.watched_paths.contains(&key)
+                        || self.atlas_path_to_id.contains_key(&key);
+                    if is_known && !seen.contains(&key_str) {
+                        seen.push(key_str);
+                    }
                 }
             }
             // An image whose reload failed is dropped from the result: `App` re-reads every
@@ -94,8 +95,8 @@ impl AssetServer {
     }
 
     /// Translate a path the OS watcher reported (the *resolved* file it fired on) back to the
-    /// *logical* dispatch key (`asset_key(logical)`) that the image cache, `watched_paths`, and the
-    /// RON registries stored.
+    /// *logical* dispatch keys (`asset_key(logical)`) that the image cache, `watched_paths`, and
+    /// the RON registries stored. One file loaded under two spellings has two.
     ///
     /// Falls back to `asset_key(changed)` — the historical behavior — when the path was not
     /// registered through the resolved→logical map. That covers the dev-from-repo-root case (where
@@ -104,12 +105,12 @@ impl AssetServer {
     ///
     /// Pure over `&self` — no watcher, so it is directly unit-testable (see `asset/tests.rs`).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn logical_for_changed(&self, changed: &std::path::Path) -> Arc<str> {
+    pub(super) fn logical_for_changed(&self, changed: &std::path::Path) -> Vec<Arc<str>> {
         let key = asset_key(changed);
         self.watched_resolved_to_logical
             .get(&key)
             .cloned()
-            .unwrap_or(key)
+            .unwrap_or_else(|| vec![key])
     }
 
     /// Register a file path with the filesystem watcher so that edits on disk are
@@ -127,21 +128,30 @@ impl AssetServer {
     pub fn watch_path(&mut self, path: impl Into<String>) {
         let path_str = path.into();
         let key = asset_key(std::path::Path::new(&path_str));
-        if self.watched_paths.contains(&key) {
-            return;
-        }
         // Watch the file that actually exists. `resolve` finds it under the asset root, which in a
         // packaged / foreign-cwd layout is NOT the logical path — and `notify` cannot watch a
         // nonexistent path, so watching the logical path verbatim silently failed to register there.
         let resolved = crate::asset_path::resolve(&path_str);
-        if let Some(ref mut w) = self._watcher {
-            let _ = w.watch(&resolved, RecursiveMode::NonRecursive);
-        }
-        // Map the key the watcher will fire on (the resolved file) back to the logical dispatch key,
-        // so `poll_reloads` reloads under the key the registries stored. Identity when they coincide.
-        self.watched_resolved_to_logical
-            .insert(asset_key(&resolved), Arc::clone(&key));
+        self.watch_file(&resolved, &key);
         self.watched_paths.insert(key);
+    }
+
+    /// Watches `resolved` (once per file that could be watched) and records `key` as one of the logical keys a change
+    /// to it dispatches under, so `poll_reloads` reloads under the keys the caches stored.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn watch_file(&mut self, resolved: &std::path::Path, key: &Arc<str>) {
+        let file = asset_key(resolved);
+        if !self.watched_files.contains(&file) {
+            if let Some(ref mut w) = self._watcher {
+                if w.watch(resolved, RecursiveMode::NonRecursive).is_ok() {
+                    self.watched_files.insert(Arc::clone(&file));
+                }
+            }
+        }
+        let keys = self.watched_resolved_to_logical.entry(file).or_default();
+        if !keys.contains(key) {
+            keys.push(Arc::clone(key));
+        }
     }
 
     /// Register a data-table file path with the filesystem watcher so that edits
