@@ -18,7 +18,12 @@ everywhere: `0.5` reads back as `#808080`.
   images, GPU particles (`color_start`/`color_end`), point and ambient light colours, the fade
   overlay and the scene-transition colour are converted to linear at the GPU boundary. Text is
   unchanged — it already behaved this way. Alpha is plain coverage and is never converted.
-  `Color` tweens still blend the stored sRGB values, as before.
+  ⚠️ **Mid-transition colours changed.** Every CPU-side colour mix — `Color`'s `Lerp` (so
+  `Color` tweens and `HitFlash`) and the CPU particle `color_start`→`color_end` ramp — still
+  mixes the stored numbers, but those numbers are now sRGB, so the mix happens in sRGB space where it used to
+  happen in linear. End points look the same; the middle is darker, most for high-contrast
+  pairs (black→white at 0.5 was 188, is now 128). GPU particles are unaffected: they convert
+  both ends first and mix in the shader, in linear as before.
 - **`WindowConfig::clear_color` and `RenderTarget::clear_color` are sRGB too**, converted to
   linear at clear time. `DEFAULT_CLEAR_COLOR` was re-encoded (`[0.08, 0.08, 0.12]` →
   `[0.3133, 0.3133, 0.3811]`) so the default background looks the same and still matches the
