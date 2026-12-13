@@ -444,6 +444,17 @@ impl DialogueBox {
         }
     }
 
+    /// [`visible_choices`](Self::visible_choices) without the list, for the per-frame draw.
+    pub(super) fn available_choices<'a>(
+        &'a self,
+        vars: &'a DialogueVars,
+    ) -> impl Iterator<Item = &'a DialogueChoice> {
+        self.pending_choices_raw()
+            .unwrap_or_default()
+            .iter()
+            .filter(move |c| c.is_available(vars))
+    }
+
     /// Whether a decision is pending given `vars` — the current line is revealed and at least
     /// one choice is visible. A line whose every choice is gated out is *not* a decision.
     pub fn is_choosing(&self, vars: &DialogueVars) -> bool {

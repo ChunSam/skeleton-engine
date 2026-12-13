@@ -1268,3 +1268,553 @@ fn trigger_zone_system_does_not_allocate_when_occupants_leave_and_return() {
         assert_no_steady_state_allocation("TriggerZoneSystem (leave and return)", worst);
     }
 }
+
+// ── Backlog groups 6-9 (v0.171.0) ─────────────────────────────────────────────────────────────
+
+/// What `App` does between two frames: change tracking is emptied (keeping its capacity), so a
+/// system that records its writes is measured the way a game pays for them.
+///
+/// `shake` runs just before each measured frame and puts the outputs somewhere the system would
+/// never leave them; `check` runs just after and requires them back. So a zero cannot come from
+/// a frame that did nothing while the warm-up's results still sat there.
+fn framed_worst(
+    system: &mut dyn System,
+    world: &mut World,
+    mut shake: impl FnMut(&mut World),
+    mut check: impl FnMut(&World),
+) -> (usize, usize) {
+    let mut worst = (0, 0);
+    for frame in 0..WARMUP_FRAMES + 2 {
+        world.clear_change_tracking();
+        let measuring = frame >= WARMUP_FRAMES;
+        if measuring {
+            shake(world);
+        }
+        let measured = measure(|| system.run(world, 1.0 / 60.0));
+        if measuring {
+            check(world);
+            worst = worst.max(measured);
+        }
+    }
+    worst
+}
+
+/// Measured before the fix with 100 cells: one `Vec` per frame.
+#[test]
+fn animated_tile_system_does_not_allocate() {
+    use engine::{AnimatedTileCell, AnimatedTileSystem};
+
+    let mut world = World::new();
+    let uvs: Vec<UvRect> = (0..4)
+        .map(|i| UvRect::new(i as f32 * 0.25, 0.0, 0.25, 1.0))
+        .collect();
+    let mut cells = Vec::new();
+    for _ in 0..100 {
+        let e = world.spawn();
+        // One frame per tick, so every measured frame writes a different UV.
+        world.add_component(e, AnimatedTileCell::new(uvs.clone(), 1.0 / 60.0, 0.0));
+        world.add_component(e, UvRect::FULL);
+        cells.push(e);
+    }
+    let second = uvs[1];
+    // A cell with no `UvRect` still has its clock advanced.
+    let bare = world.spawn();
+    world.add_component(bare, AnimatedTileCell::new(uvs, 10.0, 0.0));
+    let mut system = AnimatedTileSystem::new();
+    let sentinel = UvRect::new(9.0, 9.0, 9.0, 9.0);
+    let shake = |world: &mut World| {
+        for &e in &cells {
+            *world.get_mut::<UvRect>(e).unwrap() = sentinel;
+            world.get_mut::<AnimatedTileCell>(e).unwrap().elapsed = 0.0;
+        }
+        if let Some(cell) = world.get_mut::<AnimatedTileCell>(bare) {
+            cell.elapsed = 1.0;
+        }
+    };
+    let check = |world: &World| {
+        for &e in &cells {
+            // One frame on from `elapsed = 0`.
+            assert_eq!(*world.get::<UvRect>(e).unwrap(), second);
+        }
+        if let Some(cell) = world.get::<AnimatedTileCell>(bare) {
+            assert_eq!(cell.elapsed, 1.0 + 1.0 / 60.0);
+        }
+    };
+    let measured = framed_worst(&mut system, &mut world, shake, check);
+    // The one allocation left is the list of cells without a `UvRect` — here, the one above.
+    assert_eq!(measured.0, 1, "one bare cell: {measured:?}");
+    world.despawn(bare);
+    let measured = framed_worst(&mut system, &mut world, shake, check);
+    assert_no_steady_state_allocation("AnimatedTileSystem", measured);
+}
+
+struct Spin(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl engine::BehaviorNode for Spin {
+    fn tick(&mut self, _: &mut World, _: Entity, _: f32) -> engine::BehaviorStatus {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        engine::BehaviorStatus::Running
+    }
+}
+
+/// Accepted: the take → tick → re-add idiom boxes each tree once per frame.
+#[test]
+fn behavior_system_costs_one_box_per_tree_and_one_list() {
+    use engine::{BehaviorSystem, BehaviorTree};
+
+    for n in [10, 100] {
+        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut world = World::new();
+        for _ in 0..n {
+            let e = world.spawn();
+            world.add_component(e, BehaviorTree::new(Box::new(Spin(ticks.clone()))));
+        }
+        let measured = framed_worst(&mut BehaviorSystem, &mut world, |_| {}, |_| {});
+        assert_eq!(
+            ticks.load(std::sync::atomic::Ordering::Relaxed),
+            n * (WARMUP_FRAMES + 2)
+        );
+        eprintln!("behavior n={n}: {measured:?}");
+        assert!(measured.0 > n && measured.0 <= n + 8, "n={n}: {measured:?}");
+    }
+}
+
+/// Before the fix every frame cloned `DialogueStyle` and all of `DialogueVars`, box or not, and
+/// a drawn box copied its hint and choice labels twice.
+///
+/// What is left is one owned `String` per drawn text (`DrawText.text`) and the one list they are
+/// gathered into.
+#[test]
+fn dialogue_system_does_not_clone_style_or_vars() {
+    use engine::{DialogueChoice, DialogueVars, TextQueue};
+
+    #[derive(Clone, Copy)]
+    enum Shown {
+        Nothing,
+        Finished,
+        Typing,
+        Full,
+        Choosing,
+    }
+    const LINE: &str = "a line long enough that the typewriter is still busy after the few \
+                        frames this test runs, so the body keeps being cut from it";
+
+    fn frame(vars: usize, shown: Shown) -> (usize, usize) {
+        let mut world = World::new();
+        world.insert_resource(DialogueStyle::default());
+        world.insert_resource(TextQueue::default());
+        let mut store = DialogueVars::new();
+        for i in 0..vars {
+            store.set_bool(format!("flag{i}"), true);
+        }
+        world.insert_resource(store);
+        if !matches!(shown, Shown::Nothing) {
+            let e = world.spawn();
+            let mut d = DialogueBox::new("Guide", [LINE]);
+            match shown {
+                Shown::Finished => {
+                    while !d.is_finished() {
+                        d.advance();
+                    }
+                }
+                Shown::Full => d.advance(),
+                Shown::Choosing => {
+                    d = d.with_choices(
+                        0,
+                        [DialogueChoice::new("Yes", 0), DialogueChoice::new("No", 0)],
+                    );
+                    d.advance();
+                }
+                Shown::Nothing | Shown::Typing => {}
+            }
+            world.add_component(e, d);
+        }
+        let mut system = DialogueSystem;
+        let mut worst = (0, 0);
+        for round in 0..WARMUP_FRAMES + 2 {
+            // Cleared as the renderer does, so every measured frame has to fill it again.
+            world.resource_mut::<TextQueue>().unwrap().clear();
+            let measured = measure(|| system.run(&mut world, 1.0 / 60.0));
+            let texts: Vec<&str> = world
+                .resource::<TextQueue>()
+                .unwrap()
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect();
+            match shown {
+                Shown::Nothing | Shown::Finished => assert!(texts.is_empty(), "{texts:?}"),
+                Shown::Typing => {
+                    assert_eq!(texts.len(), 2, "{texts:?}");
+                    assert_eq!(texts[0], "Guide");
+                    assert!(LINE.starts_with(texts[1]) && texts[1].len() < LINE.len());
+                }
+                Shown::Full => {
+                    let hint = DialogueStyle::default().hint_label;
+                    assert_eq!(texts, ["Guide", LINE, hint.as_str()]);
+                }
+                Shown::Choosing => assert_eq!(texts, ["Guide", LINE, "1. Yes", "2. No"]),
+            }
+            if round >= WARMUP_FRAMES {
+                worst = worst.max(measured);
+            }
+        }
+        worst
+    }
+
+    let (none, finished) = (frame(400, Shown::Nothing), frame(400, Shown::Finished));
+    let (typing, full) = (frame(400, Shown::Typing), frame(400, Shown::Full));
+    let choosing = frame(400, Shown::Choosing);
+    eprintln!(
+        "dialogue none={none:?} finished={finished:?} typing={typing:?} full={full:?} \
+         choosing={choosing:?}"
+    );
+    assert_no_steady_state_allocation("DialogueSystem (no box)", none);
+    assert_no_steady_state_allocation("DialogueSystem (finished box)", finished);
+    assert_eq!(
+        typing,
+        frame(0, Shown::Typing),
+        "the variables must not be copied"
+    );
+    // The list, then speaker + body (+ hint | + two numbered choices).
+    assert_eq!((typing.0, full.0, choosing.0), (3, 4, 5));
+}
+
+/// Before the fix: three boxed components per animated entity per frame.
+#[test]
+fn animation_system_does_not_allocate_per_entity() {
+    use engine::{AnimationClip, AnimationPlayer, AnimationSystem, BlendUv, BlendWeight};
+
+    let mut world = World::new();
+    let frames = vec![
+        UvRect::new(0.0, 0.0, 0.5, 1.0),
+        UvRect::new(0.5, 0.0, 0.5, 1.0),
+    ];
+    let mut actors = Vec::new();
+    for _ in 0..100 {
+        let e = world.spawn();
+        world.add_component(
+            e,
+            AnimationPlayer::new(vec![AnimationClip {
+                frames: frames.clone(),
+                fps: 60.0,
+                looping: true,
+            }]),
+        );
+        actors.push(e);
+    }
+    let mut system = AnimationSystem::new();
+    let sentinel = UvRect::new(9.0, 9.0, 9.0, 9.0);
+    let measured = framed_worst(
+        &mut system,
+        &mut world,
+        |world| {
+            for &e in &actors {
+                *world.get_mut::<UvRect>(e).unwrap() = sentinel;
+                *world.get_mut::<BlendWeight>(e).unwrap() = BlendWeight(9.0);
+                world.get_mut::<BlendUv>(e).unwrap().to = sentinel;
+            }
+        },
+        |world| {
+            for &e in &actors {
+                let uv = world.get::<AnimationPlayer>(e).unwrap().current_uv();
+                assert_eq!(*world.get::<UvRect>(e).unwrap(), uv);
+                assert_eq!(world.get::<BlendWeight>(e), Some(&BlendWeight(1.0)));
+                assert_eq!(world.get::<BlendUv>(e).unwrap().to, uv);
+            }
+            // The writes are still reported, as the replacing `add_component` did.
+            assert_eq!(world.query_changed::<UvRect>().count(), 100);
+            assert_eq!(world.query_changed::<BlendWeight>().count(), 100);
+            assert_eq!(world.query_changed::<BlendUv>().count(), 100);
+        },
+    );
+    eprintln!("animation: {measured:?}");
+    assert_no_steady_state_allocation("AnimationSystem (100 players)", measured);
+}
+
+/// Before the fix: a list, then a box per timeline per frame.
+#[test]
+fn timeline_system_does_not_allocate_per_entity() {
+    use engine::{Timeline, TimelineSystem};
+
+    for n in [10, 100] {
+        let mut world = World::new();
+        let mut actors = Vec::new();
+        for _ in 0..n {
+            let e = world.spawn();
+            let mut tl = Timeline::new(100.0);
+            tl.position.add(0.0, Vec2::ZERO, engine::Easing::Linear);
+            tl.position
+                .add(100.0, Vec2::new(100.0, 0.0), engine::Easing::Linear);
+            world.add_component(e, tl);
+            world.add_component(e, Transform::default());
+            actors.push(e);
+        }
+        let measured = framed_worst(
+            &mut TimelineSystem,
+            &mut world,
+            |world| {
+                for &e in &actors {
+                    world.get_mut::<Transform>(e).unwrap().position.x = -1000.0;
+                }
+            },
+            |world| {
+                for &e in &actors {
+                    // The track runs 0→100 over 100 s, so x is the playhead's time.
+                    let time = world.get::<Timeline>(e).unwrap().time;
+                    let x = world.get::<Transform>(e).unwrap().position.x;
+                    assert!(time > 0.0 && (x - time).abs() < 1e-4, "x={x} time={time}");
+                }
+                assert_eq!(world.query_changed::<Timeline>().count(), n);
+            },
+        );
+        eprintln!("timeline n={n}: {measured:?}");
+        // The entity list, grown by doubling.
+        assert!(measured.0 > 0 && measured.0 <= 6, "n={n}: {measured:?}");
+    }
+}
+
+/// Before the fix: a list, then a sample `Vec` per animator per frame.
+#[test]
+fn skeletal_system_does_not_allocate_per_animator() {
+    use engine::{
+        BoneKeyframe, BoneTrack, SkeletalAnimationSystem, SkeletalAnimator, SkeletalClip,
+    };
+
+    for n in [10, 100] {
+        let mut world = World::new();
+        let mut bones = Vec::new();
+        for _ in 0..n {
+            let mut map = std::collections::HashMap::new();
+            let mut tracks = Vec::new();
+            for name in ["a", "b", "c", "d"] {
+                let bone = world.spawn();
+                world.add_component(bone, Transform::default());
+                map.insert(name.to_string(), bone);
+                bones.push(bone);
+                let key = |time: f32| BoneKeyframe {
+                    time,
+                    position: Vec2::new(time, 0.0),
+                    rotation: 0.0,
+                    scale: Vec2::ONE,
+                };
+                tracks.push(BoneTrack {
+                    bone: name.to_string(),
+                    keys: vec![key(0.0), key(100.0)],
+                });
+            }
+            let clip = SkeletalClip {
+                name: "walk".into(),
+                duration: 100.0,
+                looping: true,
+                tracks,
+            };
+            let root = world.spawn();
+            world.add_component(root, SkeletalAnimator::new(vec![clip], map));
+        }
+        let mut system = SkeletalAnimationSystem;
+        let measured = framed_worst(
+            &mut system,
+            &mut world,
+            |world| {
+                for &bone in &bones {
+                    world.get_mut::<Transform>(bone).unwrap().position.x = -1000.0;
+                }
+            },
+            |world| {
+                let (_, anim) = world.query::<SkeletalAnimator>().next().unwrap();
+                for &bone in &bones {
+                    // Keys run 0→100 over 100 s, so x is the playhead's time.
+                    let x = world.get::<Transform>(bone).unwrap().position.x;
+                    assert!(
+                        anim.time > 0.0 && (x - anim.time).abs() < 1e-4,
+                        "x={x} time={}",
+                        anim.time
+                    );
+                }
+            },
+        );
+        eprintln!("skeletal n={n}: {measured:?}");
+        assert!(measured.0 > 0 && measured.0 <= 6, "n={n}: {measured:?}");
+    }
+}
+
+/// An event frame copied the event tags and the whole binding table.
+#[test]
+fn anim_effect_system_event_frame_does_not_copy_the_table() {
+    fn frame(tags: usize, tag: &str) -> ((usize, usize), bool) {
+        let mut world = World::new();
+        world.insert_resource(Events::<AnimationEvent>::default());
+        let mut reg = AnimEffectRegistry::default();
+        reg.insert("fx", anim_effect_bindings(tags));
+        world.insert_resource(reg);
+        let actor = world.spawn();
+        world.add_component(actor, Sprite::default());
+        world
+            .resource_mut::<Events<AnimationEvent>>()
+            .unwrap()
+            .send(AnimationEvent {
+                entity: actor,
+                clip: 0,
+                frame: 1,
+                tag: tag.to_string(),
+            });
+        let mut system = AnimEffectSystem::new("fx");
+        for _ in 0..WARMUP_FRAMES {
+            system.run(&mut world, 1.0 / 60.0);
+        }
+        let mut worst = (0, 0);
+        for _ in 0..2 {
+            // Control: only a measured frame that applies the binding restores `secs`.
+            if let Some(flash) = world.get_mut::<HitFlash>(actor) {
+                flash.secs = 9.0;
+            }
+            worst = worst.max(measure(|| system.run(&mut world, 1.0 / 60.0)));
+            if let Some(flash) = world.get::<HitFlash>(actor) {
+                assert_eq!(flash.secs, 0.1);
+            }
+        }
+        (worst, world.get::<HitFlash>(actor).is_some())
+    }
+
+    let (unbound, flashed) = frame(64, "nobody");
+    assert!(!flashed);
+    let (bound, flashed) = frame(64, "tag0");
+    eprintln!("anim_effect unbound={unbound:?} bound={bound:?}");
+    assert!(flashed, "control: the event reached its binding");
+    assert_no_steady_state_allocation("AnimEffectSystem (event, no binding)", unbound);
+    // Re-adding the `HitFlash` component.
+    assert_eq!(bound.0, 1, "{bound:?}");
+}
+
+/// Looking an emitter up by name built (and sorted) the list of set names every time.
+#[test]
+fn emitter_lookup_by_name_does_not_allocate() {
+    use engine::{ParticleConfigRegistry, ParticleConfigSet};
+
+    let mut world = World::new();
+    world.insert_resource(Events::<ZoneEvent>::default());
+    let mut configs = ParticleConfigRegistry::default();
+    for i in 0..8 {
+        configs.insert(
+            format!("set{i}"),
+            ParticleConfigSet::from_ron_str(&format!("(emitters: {{\"e{i}\": ()}})")).unwrap(),
+        );
+    }
+    world.insert_resource(configs);
+    let mut reg = ZoneEffectRegistry::default();
+    let mut bindings = ZoneEffectBindings::default();
+    for (tag, name) in [("missing", "nope"), ("found", "e7")] {
+        bindings.bindings.insert(
+            tag.to_string(),
+            vec![ZoneEffectRule {
+                on: ZonePhase::Stayed,
+                effect: Effect::SpawnParticles {
+                    particles: name.to_string(),
+                    count: 1,
+                    at: Default::default(),
+                    offset: (0.0, 0.0),
+                },
+            }],
+        );
+    }
+    reg.insert("fx", bindings);
+    world.insert_resource(reg);
+    let zone = world.spawn();
+    world.add_component(zone, Tag("missing".to_string()));
+    let other = world.spawn();
+    world.add_component(other, Transform::default());
+    world
+        .resource_mut::<Events<ZoneEvent>>()
+        .unwrap()
+        .send(ZoneEvent::Stayed { zone, other });
+
+    let mut system = ZoneEffectSystem::new("fx");
+    let missing = steady_state_frame(&mut system, &mut world, 1.0 / 60.0);
+    world.get_mut::<Tag>(zone).unwrap().0 = "found".to_string();
+    let bursts = world.query::<engine::ParticleBurst>().count();
+    let (found, _) = measure(|| system.run(&mut world, 1.0 / 60.0));
+    eprintln!("lookup missing={missing:?} found={found}");
+    assert!(found > 0);
+    assert_eq!(
+        world.query::<engine::ParticleBurst>().count(),
+        bursts + 1,
+        "control: the lookup found its emitter"
+    );
+    assert_no_steady_state_allocation("emitter lookup (8 sets)", missing);
+}
+
+/// Accepted: bulk lists whose count does not follow the number of particles or emitters
+/// one for one, and one owned `String` per floating text (`DrawText.text`).
+#[test]
+fn particle_and_floating_text_frames_cost_bulk_buffers_only() {
+    use engine::{FloatingText, FloatingTextSystem, ParticleEmitter, TextQueue};
+
+    for n in [10, 100] {
+        let mut world = particle_world(n);
+        for _ in 0..n {
+            let e = world.spawn();
+            world.add_component(e, Transform::default());
+            let mut emitter = ParticleEmitter::default();
+            emitter.emit = false;
+            world.add_component(e, emitter);
+        }
+        // Emitters that are due once a second: none fires while warming up or being measured.
+        for (_, emitter) in world.query_mut::<ParticleEmitter>() {
+            emitter.emit = true;
+            emitter.spawn_rate = 1.0;
+        }
+        let actors: Vec<Entity> = world.query::<Particle>().map(|(e, _)| e).collect();
+        let particles = framed_worst(
+            &mut ParticleSystem,
+            &mut world,
+            |world| {
+                for &e in &actors {
+                    world.get_mut::<Particle>(e).unwrap().age = 0.0;
+                    world.get_mut::<Transform>(e).unwrap().position = Vec2::ZERO;
+                }
+            },
+            |world| {
+                for &e in &actors {
+                    assert_eq!(world.get::<Particle>(e).unwrap().age, 1.0 / 60.0);
+                    assert_eq!(world.get::<Transform>(e).unwrap().position.x, 1.0 / 60.0);
+                }
+            },
+        );
+        // The measured frames went through the emitters: their timers hold those frames too, so
+        // all of them come due now. Without the 5 frames above this step falls short.
+        assert_eq!(world.query::<Particle>().count(), n);
+        ParticleSystem.run(&mut world, 1.0 - 4.5 / 60.0);
+        assert_eq!(
+            world.query::<Particle>().count(),
+            2 * n,
+            "control: emitters ran"
+        );
+
+        let mut world = World::new();
+        world.insert_resource(TextQueue::default());
+        let mut texts = Vec::new();
+        for i in 0..n {
+            let e = world.spawn();
+            world.add_component(e, Transform::default());
+            let mut ft = FloatingText::new(format!("-{i}"));
+            ft.lifetime = 1000.0;
+            world.add_component(e, ft);
+            texts.push(format!("-{i}"));
+        }
+        let floating = framed_worst(
+            &mut FloatingTextSystem,
+            &mut world,
+            |world| world.resource_mut::<TextQueue>().unwrap().clear(),
+            |world| {
+                let queue = world.resource::<TextQueue>().unwrap();
+                assert!(queue.iter().map(|d| &d.text).eq(texts.iter()));
+            },
+        );
+        eprintln!("particle n={n}: {particles:?}; floating n={n}: {floating:?}");
+        assert!(particles.0 > 0 && particles.0 <= 12, "n={n}: {particles:?}");
+        assert!(
+            floating.0 >= n && floating.0 <= n + 8,
+            "n={n}: {floating:?}"
+        );
+    }
+}

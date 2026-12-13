@@ -312,10 +312,9 @@ impl crate::ecs::System for TimelineSystem {
         let entities: Vec<crate::ecs::Entity> = world.query::<Timeline>().map(|(e, _)| e).collect();
 
         for entity in entities {
-            // Take the timeline out to avoid double-borrow
-            let mut tl = match world.take_component::<Timeline>(entity) {
-                Some(t) => t,
-                None => continue,
+            // Advance and sample under one borrow, then apply: everything sampled is `Copy`.
+            let Some(tl) = world.get_mut::<Timeline>(entity) else {
+                continue;
             };
 
             // Advance time
@@ -335,62 +334,50 @@ impl crate::ecs::System for TimelineSystem {
             }
 
             let t = tl.time;
+            let position = tl.position.sample(t);
+            let rotation = tl.rotation.sample(t);
+            let scale = tl.scale.sample(t);
+            let color = tl.color.sample(t);
+            let alpha = tl.alpha.sample(t);
+            let zoom = tl.zoom.sample(t);
+            world.mark_rewritten::<Timeline>(entity);
 
             // A `CameraTarget` entity drives the `Camera` resource (a virtual
             // rig) instead of its own Transform/Sprite: position → camera
             // position, zoom → camera zoom. Its other tracks are ignored.
             if world.get::<CameraTarget>(entity).is_some() {
-                if let Some(pos) = tl.position.sample(t) {
-                    if let Some(cam) = world.resource_mut::<Camera>() {
+                if let Some(cam) = world.resource_mut::<Camera>() {
+                    if let Some(pos) = position {
                         cam.position = pos;
                     }
-                }
-                if let Some(zoom) = tl.zoom.sample(t) {
-                    if let Some(cam) = world.resource_mut::<Camera>() {
+                    if let Some(zoom) = zoom {
                         cam.zoom = zoom;
                     }
                 }
-                world.add_component(entity, tl);
                 continue;
             }
 
-            // Apply position
-            if let Some(pos) = tl.position.sample(t) {
-                if let Some(transform) = world.get_mut::<Transform>(entity) {
+            if let Some(transform) = world.get_mut::<Transform>(entity) {
+                if let Some(pos) = position {
                     transform.position = pos;
                 }
-            }
-
-            // Apply rotation
-            if let Some(rot) = tl.rotation.sample(t) {
-                if let Some(transform) = world.get_mut::<Transform>(entity) {
+                if let Some(rot) = rotation {
                     transform.rotation = rot;
                 }
-            }
-
-            // Apply scale
-            if let Some(scale) = tl.scale.sample(t) {
-                if let Some(transform) = world.get_mut::<Transform>(entity) {
+                if let Some(scale) = scale {
                     transform.scale = scale;
                 }
             }
 
-            // Apply color
-            if let Some(color) = tl.color.sample(t) {
-                if let Some(sprite) = world.get_mut::<Sprite>(entity) {
+            if let Some(sprite) = world.get_mut::<Sprite>(entity) {
+                if let Some(color) = color {
                     sprite.color = color;
                 }
-            }
-
-            // Apply alpha (overrides sprite.color.a)
-            if let Some(alpha) = tl.alpha.sample(t) {
-                if let Some(sprite) = world.get_mut::<Sprite>(entity) {
+                // Alpha overrides sprite.color.a
+                if let Some(alpha) = alpha {
                     sprite.color.a = alpha;
                 }
             }
-
-            // Put the timeline back
-            world.add_component(entity, tl);
         }
     }
 }
@@ -405,6 +392,20 @@ mod tests {
     use crate::ecs::{System, World};
     use crate::tween::Easing;
     use glam::Vec2;
+
+    /// A timeline added and then replaced in the same tick is in both tracking sets; running the
+    /// system leaves it reported as added only, as the old take + re-add did.
+    #[test]
+    fn same_tick_added_timeline_is_not_reported_as_changed() {
+        let mut world = World::new();
+        let e = world.spawn();
+        world.add_component(e, Timeline::new(1.0));
+        world.add_component(e, Timeline::new(2.0));
+        assert_eq!(world.query_changed::<Timeline>().count(), 1);
+        TimelineSystem.run(&mut world, 0.1);
+        assert_eq!(world.query_added::<Timeline>().count(), 1);
+        assert_eq!(world.query_changed::<Timeline>().count(), 0);
+    }
 
     #[test]
     fn track_sample_before_first_keyframe() {

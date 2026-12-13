@@ -1,23 +1,12 @@
 //! [`DialogueSystem`] — ticks every [`DialogueBox`]'s typewriter and renders the active box
 //! (speaker + revealed text + choices/hint + optional portrait) as screen-space UI.
 
-use crate::asset::{Handle, ImageAsset};
 use crate::ecs::{System, World};
 use crate::locale::LocaleResource;
 use crate::renderer::{DrawImage, DrawText, TextQueue, UiImageQueue};
 use crate::resources::ViewportSize;
 
 use super::{DialogueBox, DialogueStyle, DialogueVars};
-
-/// What [`DialogueSystem`] gathers per active box before drawing — pulled out of the query borrow
-/// so the text + image queues can be written afterward.
-struct DrawItem {
-    speaker: String,
-    body: String,
-    full: bool,
-    choices: Vec<String>,
-    portrait: Option<Handle<ImageAsset>>,
-}
 
 /// Ticks every [`DialogueBox`]'s typewriter and renders the active box (speaker + revealed text +
 /// an advance hint) as screen-space text near the bottom of the viewport. When a box sets a
@@ -58,123 +47,106 @@ impl System for DialogueSystem {
             d.tick(dt);
         }
 
-        // 2. Gather what to draw for active boxes (releases the query borrow).
-        // Style is a game-overridable resource; absent, `default()` reproduces the original look.
-        // Cloned once (it owns the hint label) to release the resource borrow before the queries.
-        let style = world
-            .resource::<DialogueStyle>()
-            .cloned()
-            .unwrap_or_default();
+        // 2. Build what to draw for the active boxes. Style and variables are read where they are
+        // (both absent: the defaults), so the only copies are the strings the queue must own.
+        let no_style;
+        let style = match world.resource::<DialogueStyle>() {
+            Some(style) => style,
+            // Allocates the default hint label — only in a world that registered no style.
+            None => {
+                if !world.query::<DialogueBox>().any(|(_, d)| !d.is_finished()) {
+                    return;
+                }
+                no_style = DialogueStyle::default();
+                &no_style
+            }
+        };
+        let no_vars = DialogueVars::default();
+        let vars = world.resource::<DialogueVars>().unwrap_or(&no_vars);
         let (vw, vh) = world
             .resource::<ViewportSize>()
             .map(|v| (v.width, v.height))
             .unwrap_or((style.fallback_viewport.x, style.fallback_viewport.y));
-        // Clone DialogueVars (or empty) to filter conditional choices without holding a
-        // resource borrow across the query below.
-        let vars = world
-            .resource::<DialogueVars>()
-            .cloned()
-            .unwrap_or_default();
-        let items: Vec<DrawItem> = world
-            .query::<DialogueBox>()
-            .filter(|(_, d)| !d.is_finished())
-            .map(|(_, d)| DrawItem {
-                speaker: d.speaker.clone(),
-                body: d.visible_text().to_string(),
-                full: d.line_fully_revealed(),
-                // Visible (cond-passing) choice labels, already resolved into `text` by step 0.
-                choices: d
-                    .visible_choices(&vars)
-                    .iter()
-                    .map(|c| c.text.clone())
-                    .collect(),
-                portrait: d.portrait.clone(),
-            })
-            .collect();
-        if items.is_empty() {
-            return;
-        }
+        let draw_images = world.resource::<UiImageQueue>().is_some();
+        let draw_text = world.resource::<TextQueue>().is_some();
 
-        // 3. Render near the bottom of the screen, driven by `style`.
-        //
-        // A box with a `portrait` draws a square image on the left and shifts its text right to
-        // clear it; a box without one keeps the no-portrait left margin.
-        let text_x = |has_portrait: bool| {
-            if has_portrait {
-                style.portrait_x + style.portrait_size + style.portrait_text_gap
-            } else {
-                style.text_margin
+        // Render near the bottom of the screen, driven by `style`.
+        let mut images: Vec<DrawImage> = Vec::new();
+        let mut texts: Vec<DrawText> = Vec::new();
+        for (_e, d) in world.query::<DialogueBox>() {
+            if d.is_finished() {
+                continue;
             }
-        };
-
-        // 3a. Portraits — screen-space images to the left of the text, drawn through the same UI
-        //     image queue the renderer presents over the scene. Borrow `&items` here; the text
-        //     loop below consumes `items`.
-        if let Some(iq) = world.resource_mut::<UiImageQueue>() {
-            for item in &items {
-                if let Some(handle) = &item.portrait {
-                    iq.push(DrawImage::with_handle(
-                        style.portrait_x,
-                        vh - style.portrait_bottom_offset,
-                        style.portrait_size,
-                        style.portrait_size,
-                        handle.clone(),
-                    ));
-                }
-            }
-        }
-
-        // 3b. Speaker + body + choices/hint text.
-        if let Some(tq) = world.resource_mut::<TextQueue>() {
-            for item in items {
-                let DrawItem {
-                    speaker,
-                    body,
-                    full,
-                    choices,
-                    portrait,
-                } = item;
-                let x0 = text_x(portrait.is_some());
-                if !speaker.is_empty() {
-                    tq.push(DrawText::new(
-                        speaker,
-                        crate::Vec2::new(x0, vh - style.speaker_bottom_offset),
-                        style.speaker_font_size,
-                        style.speaker_color,
-                    ));
-                }
-                tq.push(
-                    DrawText::new(
-                        body,
-                        crate::Vec2::new(x0, vh - style.body_bottom_offset),
-                        style.body_font_size,
-                        style.body_color,
-                    )
-                    .with_bounds(crate::Vec2::new(vw - 2.0 * x0, style.body_height)),
-                );
-                if !choices.is_empty() {
-                    // A decision is pending → numbered choice list (replaces the advance hint).
-                    let mut y = vh - style.choice_bottom_offset;
-                    for (i, label) in choices.iter().enumerate() {
-                        tq.push(DrawText::new(
-                            format!("{}. {}", i + 1, label),
-                            crate::Vec2::new(x0 + style.choice_indent, y),
-                            style.choice_font_size,
-                            style.choice_color,
+            // A box with a `portrait` draws a square image on the left and shifts its text right
+            // to clear it; a box without one keeps the no-portrait left margin.
+            let x0 = match &d.portrait {
+                Some(handle) => {
+                    if draw_images {
+                        images.push(DrawImage::with_handle(
+                            style.portrait_x,
+                            vh - style.portrait_bottom_offset,
+                            style.portrait_size,
+                            style.portrait_size,
+                            handle.clone(),
                         ));
-                        y += style.choice_line_step;
                     }
-                } else if full {
-                    tq.push(DrawText::new(
-                        style.hint_label.clone(),
-                        crate::Vec2::new(
-                            vw - style.hint_right_offset,
-                            vh - style.hint_bottom_offset,
-                        ),
-                        style.hint_font_size,
-                        style.hint_color,
-                    ));
+                    style.portrait_x + style.portrait_size + style.portrait_text_gap
                 }
+                None => style.text_margin,
+            };
+            if !draw_text {
+                continue;
+            }
+            if !d.speaker.is_empty() {
+                texts.push(DrawText::new(
+                    d.speaker.as_str(),
+                    crate::Vec2::new(x0, vh - style.speaker_bottom_offset),
+                    style.speaker_font_size,
+                    style.speaker_color,
+                ));
+            }
+            texts.push(
+                DrawText::new(
+                    d.visible_text(),
+                    crate::Vec2::new(x0, vh - style.body_bottom_offset),
+                    style.body_font_size,
+                    style.body_color,
+                )
+                .with_bounds(crate::Vec2::new(vw - 2.0 * x0, style.body_height)),
+            );
+            // Visible (cond-passing) choice labels, already resolved into `text` by step 0.
+            let mut y = vh - style.choice_bottom_offset;
+            let mut choosing = false;
+            for (i, choice) in d.available_choices(vars).enumerate() {
+                choosing = true;
+                texts.push(DrawText::new(
+                    format!("{}. {}", i + 1, choice.text),
+                    crate::Vec2::new(x0 + style.choice_indent, y),
+                    style.choice_font_size,
+                    style.choice_color,
+                ));
+                y += style.choice_line_step;
+            }
+            // A pending decision's numbered list replaces the advance hint.
+            if !choosing && d.line_fully_revealed() {
+                texts.push(DrawText::new(
+                    style.hint_label.as_str(),
+                    crate::Vec2::new(vw - style.hint_right_offset, vh - style.hint_bottom_offset),
+                    style.hint_font_size,
+                    style.hint_color,
+                ));
+            }
+        }
+
+        // 3. Queue it: portraits are screen-space images the renderer presents over the scene.
+        if let Some(iq) = world.resource_mut::<UiImageQueue>() {
+            for image in images {
+                iq.push(image);
+            }
+        }
+        if let Some(tq) = world.resource_mut::<TextQueue>() {
+            for text in texts {
+                tq.push(text);
             }
         }
     }

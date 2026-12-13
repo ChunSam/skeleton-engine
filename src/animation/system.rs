@@ -53,6 +53,16 @@ fn frame_dur(fps: f32) -> f32 {
     }
 }
 
+/// `add_component`, but overwriting an existing value where it sits: a replacing
+/// `add_component` boxes every value anew, three times per entity per frame here. Both record
+/// the write as a change.
+fn write<T: Send + Sync + 'static>(world: &mut World, entity: Entity, value: T) {
+    match world.get_mut_tracked::<T>(entity) {
+        Some(slot) => *slot = value,
+        None => world.add_component(entity, value),
+    }
+}
+
 impl System for AnimationSystem {
     fn run(&mut self, world: &mut World, dt: f32) {
         self.scratch.clear();
@@ -211,9 +221,9 @@ impl System for AnimationSystem {
             };
 
             // Write components after the AnimationPlayer borrow is released
-            world.add_component(entity, uv);
-            world.add_component(entity, BlendWeight(weight));
-            world.add_component(entity, blend_uv);
+            write(world, entity, uv);
+            write(world, entity, BlendWeight(weight));
+            write(world, entity, blend_uv);
 
             // Match the frames entered this tick against the entity's event defs (if any).
             // Outgoing (current) clip first, then the incoming clip of a crossfade.

@@ -343,6 +343,16 @@ impl ParticleConfigRegistry {
         self.inner.reload_path(path, "particle_config");
     }
 
+    /// The emitter `name` from the first set — in [`names`](Self::names) order — that has one.
+    pub(crate) fn find_emitter(&self, name: &str) -> Option<ParticleEmitter> {
+        let (_, set) = self
+            .inner
+            .iter()
+            .filter(|(_, set)| set.names().any(|n| n == name))
+            .min_by_key(|&(set_name, _)| set_name)?;
+        set.emitter(name)
+    }
+
     /// Sorted list of registered config-set names.
     pub fn names(&self) -> Vec<String> {
         self.inner.names()

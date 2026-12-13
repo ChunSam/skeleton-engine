@@ -84,13 +84,24 @@ impl Slot {
     /// cfg-split backends. Keeping it un-gated is what lets the regression test run everywhere.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    fn apply_snapshot(&mut self, buttons: HashSet<GamepadButton>, axes: HashMap<GamepadAxis, f32>) {
-        self.just_pressed
-            .extend(buttons.difference(&self.pressed).copied());
-        self.just_released
-            .extend(self.pressed.difference(&buttons).copied());
-        self.pressed = buttons;
-        self.axes = axes;
+    fn apply_snapshot(&mut self, buttons: &[(GamepadButton, bool)], axes: &[(GamepadAxis, f32)]) {
+        let held = || buttons.iter().filter(|(_, down)| *down).map(|&(b, _)| b);
+        for button in held() {
+            if !self.pressed.contains(&button) {
+                self.just_pressed.insert(button);
+            }
+        }
+        self.just_released.extend(
+            self.pressed
+                .iter()
+                .copied()
+                .filter(|&was| held().all(|b| b != was)),
+        );
+        // Refilled, not replaced: this runs on every event-loop wake.
+        self.pressed.clear();
+        self.pressed.extend(held());
+        self.axes.clear();
+        self.axes.extend(axes.iter().copied());
     }
 }
 
@@ -260,8 +271,8 @@ impl GamepadState {
     pub(crate) fn apply_macos_snapshot(
         &mut self,
         pad: usize,
-        buttons: HashSet<GamepadButton>,
-        axes: HashMap<GamepadAxis, f32>,
+        buttons: &[(GamepadButton, bool)],
+        axes: &[(GamepadAxis, f32)],
     ) {
         if pad >= 4 {
             return;
@@ -360,11 +371,11 @@ mod tests {
         let mut slot = Slot::new();
 
         // Event-loop iteration 1: the button goes down.
-        slot.apply_snapshot(HashSet::from([GamepadButton::South]), HashMap::new());
+        slot.apply_snapshot(&[(GamepadButton::South, true)], &[]);
         assert!(slot.just_pressed.contains(&GamepadButton::South));
 
         // Iteration 2 — still held, and still no frame boundary, so no flush has run.
-        slot.apply_snapshot(HashSet::from([GamepadButton::South]), HashMap::new());
+        slot.apply_snapshot(&[(GamepadButton::South, true)], &[]);
         assert!(
             slot.just_pressed.contains(&GamepadButton::South),
             "press edge dropped by a second snapshot taken before the frame read it"
@@ -379,9 +390,9 @@ mod tests {
         );
 
         // The release edge has the same property.
-        slot.apply_snapshot(HashSet::new(), HashMap::new());
+        slot.apply_snapshot(&[(GamepadButton::South, false)], &[]);
         assert!(slot.just_released.contains(&GamepadButton::South));
-        slot.apply_snapshot(HashSet::new(), HashMap::new());
+        slot.apply_snapshot(&[(GamepadButton::South, false)], &[]);
         assert!(
             slot.just_released.contains(&GamepadButton::South),
             "release edge dropped by a second snapshot taken before the frame read it"
