@@ -333,30 +333,32 @@ impl DataTableRegistry {
         v
     }
 
-    /// Re-load the table whose `.path == path` from disk — unless `dirty` is set,
-    /// in which case the unsaved edits are kept and a warning is logged.
+    /// Re-load every table whose source file is `path` — two names can share one file. A table
+    /// with `dirty` set keeps its unsaved edits (and logs a warning) without blocking the others.
     ///
-    /// Returns a [`ReloadOutcome`] so callers can show an accurate status message.
+    /// Returns a [`ReloadOutcome`] so callers can show an accurate status message. For several
+    /// matches it reports `Err` if any load failed, else `Reloaded` if any table reloaded, else
+    /// `SkippedDirty`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn reload_path(&mut self, path: &str) -> ReloadOutcome {
-        // `AssetServer::poll_reloads` reports the CANONICAL path (`asset_key` canonicalizes),
-        // while `t.path` is whatever was passed to `load` (often relative). Compare by
-        // canonicalized form so a relatively-loaded table still hot-reloads from disk.
-        let canon = |p: &str| {
-            std::path::Path::new(p)
-                .canonicalize()
-                .unwrap_or_else(|_| std::path::PathBuf::from(p))
-        };
-        let target = canon(path);
-        let name = self
+        // `AssetServer::poll_reloads` reports one canonical spelling, while `t.path` is whatever
+        // was passed to `load`. Compare the files the spellings resolve to.
+        let target = crate::asset_path::file_identity(path);
+        let names: Vec<String> = self
             .tables
             .iter()
-            .find(|(_, t)| canon(&t.path) == target)
-            .map(|(n, _)| n.clone());
-        let Some(name) = name else {
-            return ReloadOutcome::NotFound;
-        };
-        self.reload_name(&name)
+            .filter(|(_, t)| crate::asset_path::file_identity(&t.path) == target)
+            .map(|(n, _)| n.clone())
+            .collect();
+        let outcomes: Vec<ReloadOutcome> = names.iter().map(|n| self.reload_name(n)).collect();
+        [
+            ReloadOutcome::Err,
+            ReloadOutcome::Reloaded,
+            ReloadOutcome::SkippedDirty,
+        ]
+        .into_iter()
+        .find(|o| outcomes.contains(o))
+        .unwrap_or(ReloadOutcome::NotFound)
     }
 
     /// Re-load the table registered as `name` from its own path — unless `dirty` is set, in
@@ -366,8 +368,7 @@ impl DataTableRegistry {
     /// The editor's Reload button goes through here. It used to resolve by *path*, and two
     /// names loaded from one file then reloaded or skipped whichever `reload_path` found first —
     /// hash-order dependent — while the status named the selected table either way
-    /// (v0.156.14). `reload_path` is the file watcher's entry and still resolves by path; a
-    /// file shared by two names hot-reloads one of them, which is that path's limitation.
+    /// (v0.156.14). `reload_path` is the file watcher's entry; it reloads every name on the file.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn reload_name(&mut self, name: &str) -> ReloadOutcome {
         let Some(table) = self.tables.get(name) else {
@@ -596,6 +597,41 @@ mod tests {
             "reloaded table must reflect the on-disk edit, got {hp:?}"
         );
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// One file under two names: every clean alias reloads; a dirty one keeps its edits and
+    /// does not block the others.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn reload_path_updates_every_clean_alias() {
+        let dir = std::env::temp_dir();
+        let file = dir.join(format!("dt_alias_{}.ron", std::process::id()));
+        std::fs::write(&file, SAMPLE).expect("write");
+        let path = file.to_string_lossy().to_string();
+        let dotted = format!(
+            "{}/./{}",
+            dir.to_string_lossy(),
+            file.file_name().unwrap().to_string_lossy()
+        );
+        let mut reg = DataTableRegistry::default();
+        // Several of each, so hash order cannot make a first-match implementation pass.
+        for name in ["a", "b", "c"] {
+            reg.load(name, &path).expect("load");
+        }
+        reg.load("d", &dotted).expect("load");
+        reg.load("edited", &path).expect("load");
+        reg.get_mut("edited").unwrap().dirty = true;
+
+        std::fs::write(&file, r#"[(name: "Goblin", hp: 99, speed: 1.2)]"#).expect("rewrite");
+        let outcome = reg.reload_path(&path);
+        let _ = std::fs::remove_file(&file);
+
+        assert_eq!(outcome, ReloadOutcome::Reloaded);
+        for name in ["a", "b", "c", "d"] {
+            assert_eq!(reg.get(name).unwrap().rows.len(), 1, "{name} is stale");
+        }
+        assert_eq!(reg.get("edited").unwrap().rows.len(), 2, "edits lost");
+        assert!(reg.get("edited").unwrap().dirty);
     }
 
     #[test]

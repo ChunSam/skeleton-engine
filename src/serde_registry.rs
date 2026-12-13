@@ -119,19 +119,19 @@ impl SerdeComponentRegistry {
                     // Serialize `T` to a RON string and store it as ron::Value::String.
                     // We do not parse to ron::Value::Map because that path loses enum
                     // variant names (the Value representation has no enum concept).
-                    world.get::<T>(entity).and_then(|c| {
-                        match ron::to_string(c) {
+                    world
+                        .get::<T>(entity)
+                        .and_then(|c| match ron::to_string(c) {
                             Ok(s) => Some(ron::Value::String(s)),
                             Err(e) => {
                                 log::warn!(
-                                    "SerdeComponentRegistry: failed to serialize {}: {} — omitted from scene",
+                                    "SerdeComponentRegistry: failed to serialize {}: {}",
                                     std::any::type_name::<T>(),
                                     e
                                 );
                                 None
                             }
-                        }
-                    })
+                        })
                 }),
                 deserialize: Box::new(|world, entity, val| {
                     // Extract the stored RON string and parse it as T.
@@ -173,6 +173,29 @@ impl SerdeComponentRegistry {
             .iter()
             .filter_map(|(name, entry)| (entry.serialize)(world, entity).map(|v| (name.clone(), v)))
             .collect()
+    }
+
+    /// Like [`serialize_entity`](Self::serialize_entity), but a component that is present and
+    /// fails to serialize is an error naming it, instead of being left out. Use this before
+    /// writing a file: an omitted component is deleted from what was saved before.
+    pub fn try_serialize_entity(
+        &self,
+        world: &World,
+        entity: Entity,
+    ) -> Result<HashMap<String, ron::Value>, String> {
+        let mut out = HashMap::new();
+        for (name, entry) in &self.entries {
+            match (entry.serialize)(world, entity) {
+                Some(value) => {
+                    out.insert(name.clone(), value);
+                }
+                None if (entry.has_component)(world, entity) => {
+                    return Err(format!("component {name:?} could not be serialized"));
+                }
+                None => {}
+            }
+        }
+        Ok(out)
     }
 
     /// Deserializes `components` into `entity`.

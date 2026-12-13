@@ -45,6 +45,8 @@ pub(in crate::app) fn do_save_scene_with_list(
     let mut scene_def = crate::prefab::SceneDef::default();
     let sorted = crate::hierarchy::topological_sort_entities(entity_list, &app.world);
     let mut dropped_parent_links: u32 = 0;
+    // Set when a component cannot be serialized: nothing is written, so the file keeps it.
+    let mut failed_component: Option<String> = None;
     for &e in &sorted {
         let tag = app.world.get::<crate::prefab::Tag>(e).map(|t| t.0.clone());
         let transform = app.world.get::<crate::components::Transform>(e).cloned();
@@ -61,11 +63,18 @@ pub(in crate::app) fn do_save_scene_with_list(
             );
             dropped_parent_links += 1;
         }
-        let components = app
+        let components = match app
             .world
             .resource::<crate::prefab::SerdeComponentRegistry>()
-            .map(|r| r.serialize_entity(&app.world, e))
-            .unwrap_or_default();
+            .map(|r| r.try_serialize_entity(&app.world, e))
+        {
+            Some(Ok(components)) => components,
+            Some(Err(err)) => {
+                failed_component = Some(err);
+                break;
+            }
+            None => Default::default(),
+        };
         if tag.is_some() || transform.is_some() || sprite.is_some() || !components.is_empty() {
             scene_def.entities.push(crate::prefab::EntityDef {
                 tag,
@@ -78,7 +87,10 @@ pub(in crate::app) fn do_save_scene_with_list(
     }
     let count = scene_def.entities.len();
     let path = app.editor.editor_save_path.clone();
-    let save_result = scene_def.save(std::path::Path::new(&path));
+    let save_result = match failed_component {
+        Some(err) => Err(crate::save::SaveError::Ron(err)),
+        None => scene_def.save(std::path::Path::new(&path)),
+    };
     // Surface the outcome as a toast (covers both the toolbar button and Ctrl+S).
     match &save_result {
         Ok(()) => app.push_editor_toast(
@@ -325,6 +337,77 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[derive(Clone, serde::Deserialize)]
+    struct Unsaveable;
+    impl serde::Serialize for Unsaveable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("cannot serialize"))
+        }
+    }
+
+    /// A component the registry cannot serialize must fail the scene and prefab saves and leave
+    /// the files as they were, not be written out without it.
+    #[test]
+    fn a_component_that_fails_to_serialize_fails_the_save() {
+        let dir = std::env::temp_dir();
+        let scene = dir.join(format!("save_fails_scene_{}.ron", std::process::id()));
+        let prefab = dir.join(format!("save_fails_prefab_{}.ron", std::process::id()));
+        std::fs::write(&scene, "previous scene").unwrap();
+        std::fs::write(&prefab, "previous prefab").unwrap();
+
+        let mut app = App::new();
+        app.register_serde_component::<Unsaveable>("Unsaveable", None);
+        let e = app.world.spawn();
+        app.world.add_component(e, Tag("hero".into()));
+        app.world.add_component(e, Unsaveable);
+
+        app.editor.editor_save_path = scene.to_string_lossy().to_string();
+        super::do_save_scene(&mut app);
+        app.save_selected_as_prefab(e, &prefab.to_string_lossy());
+        let scene_after = std::fs::read_to_string(&scene).unwrap();
+        let prefab_after = std::fs::read_to_string(&prefab).unwrap();
+        let _ = std::fs::remove_file(&scene);
+        let _ = std::fs::remove_file(&prefab);
+
+        assert_eq!(scene_after, "previous scene");
+        assert_eq!(prefab_after, "previous prefab");
+        for status in [&app.editor.editor_save_status, &app.editor.prefab_status] {
+            let status = status.as_deref().unwrap_or_default();
+            assert!(status.contains("Unsaveable"), "got {status:?}");
+        }
+    }
+
+    static SERIALIZE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[derive(Clone, serde::Deserialize)]
+    struct SaveableOnce;
+    impl serde::Serialize for SaveableOnce {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            if SERIALIZE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                s.serialize_unit()
+            } else {
+                Err(serde::ser::Error::custom("only the first call works"))
+            }
+        }
+    }
+
+    /// The prefab is written from the values that passed the check, not from a second
+    /// serialization that could fail and silently leave the component out.
+    #[test]
+    fn a_prefab_save_writes_the_components_it_checked() {
+        let path = std::env::temp_dir().join(format!("prefab_once_{}.ron", std::process::id()));
+        let mut app = App::new();
+        app.register_serde_component::<SaveableOnce>("SaveableOnce", None);
+        let e = app.world.spawn();
+        app.world.add_component(e, SaveableOnce);
+
+        app.save_selected_as_prefab(e, &path.to_string_lossy());
+        let written = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(written.contains("SaveableOnce"), "got {written:?}");
     }
 
     /// Control: the same staged command DOES restore its entity when no load intervenes.

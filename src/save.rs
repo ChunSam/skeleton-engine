@@ -41,7 +41,8 @@ pub enum SaveError {
     Ron(String),
     Corrupted,
     /// The operation isn't available in the current environment (e.g. no `localStorage`), or a
-    /// save is tagged with a schema version newer than the migrator knows.
+    /// save is tagged with a schema version newer than the migrator knows, or with an envelope
+    /// format this build does not know.
     Unsupported,
 }
 
@@ -54,7 +55,7 @@ impl std::fmt::Display for SaveError {
             SaveError::Unsupported => {
                 write!(
                     f,
-                    "Operation not supported in this environment (no storage, or a future save version)"
+                    "Operation not supported in this environment (no storage, or a future save version or format)"
                 )
             }
         }
@@ -117,7 +118,7 @@ pub fn save_path(app_name: &str, file: &str) -> PathBuf {
 ///
 /// The bytes go to a staging file **beside** `path` (same directory, so the final `rename` stays
 /// on one filesystem and is atomic), are flushed with `sync_all`, and only then renamed over the
-/// target. On any error the staging file is removed and the target is untouched.
+/// target; the directory is then synced, except on Windows. On any error the staging file is removed and the target is untouched.
 ///
 /// The staging name is unique per call: `<file>.<pid>.<n>.tmp`. A fixed `<file>.tmp` used to be
 /// shared by every writer of that path, so two concurrent saves of one slot could rename each
@@ -132,8 +133,24 @@ pub fn save_path(app_name: &str, file: &str) -> PathBuf {
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     write_atomic_via(path, bytes, &staging_path(path), |f, b| f.write_all(b))?;
+    #[cfg(not(windows))]
+    sync_parent_dir(path);
     sweep_stale_staging(path);
     Ok(())
+}
+
+/// Flushes the directory entry, so the rename itself survives a power loss. A failure is logged,
+/// not returned: the new file is already in place. Skipped on Windows, which cannot open a
+/// directory to sync it.
+#[cfg(not(any(target_arch = "wasm32", windows)))]
+fn sync_parent_dir(path: &Path) {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    if let Err(e) = fs::File::open(dir).and_then(|d| d.sync_all()) {
+        log::warn!("save: could not sync directory {}: {e}", dir.display());
+    }
 }
 
 /// How old a staging file must be before a later write may sweep it. A write stages and renames
@@ -500,6 +517,8 @@ fn decrypt_save_bytes(bytes: &[u8], key: SaveKey) -> Result<Vec<u8>, SaveError> 
 
 // ── Versioned save migration ─────────────────────────────────────────────────
 
+mod migrate_value;
+
 /// Internal envelope stored on disk by [`save_versioned`].
 ///
 /// `format` selects how `data` encodes the payload:
@@ -528,6 +547,9 @@ struct VersionedEnvelopeOwned {
     data: ron::Value,
 }
 
+/// Envelope `format` of a pre-0.116 tree envelope, which has no `format` field.
+const ENVELOPE_FORMAT_LEGACY: u32 = 0;
+
 /// Envelope `format` tag for payload-as-RON-text (see [`VersionedEnvelope`]).
 const ENVELOPE_FORMAT_TEXT: u32 = 1;
 
@@ -536,6 +558,23 @@ const ENVELOPE_FORMAT_TEXT: u32 = 1;
 /// Each step is a closure that transforms the raw [`ron::Value`] representing the
 /// save payload from one schema version to the next. Steps must be registered in
 /// ascending order starting from 0.
+///
+/// # Enum values
+///
+/// `ron::Value` has no enum variants, so a step sees one as a one-entry map keyed
+/// `"$variant:<Name>"`. The entry holds `()` for a unit variant, a sequence for a tuple or
+/// newtype variant (`Coin(5)` → `[5]`) and a map for a struct variant. A step that leaves these
+/// maps alone leaves the enums intact; to add or rename a variant, build or rekey such a map.
+/// `Option` is not affected.
+///
+/// Exception: variants named like RON keywords reach a step as plain values, not marker maps —
+/// unit `None` as `Value::Option(None)`, newtype `Some(x)` as `Value::Option(Some(x))`, unit
+/// `true` / `false` as `Value::Bool`, and unit `NaN` / `inf` as `Value::Number`. The final load
+/// turns them back into variants when the target type is an enum.
+///
+/// Saves written before 0.116 never held variant names, so none appear.
+/// A limitation: a one-entry map of your own whose string key starts with `$variant:` cannot be
+/// told apart from an enum variant in a step.
 ///
 /// The *current schema version* equals the number of registered steps: zero steps
 /// means version 0, one step means the migrator can upgrade version 0 → 1 and the
@@ -615,11 +654,7 @@ impl Default for SaveMigrator {
 /// serde-serializable payload round-trips with full fidelity — **including data-carrying enum
 /// variants** (e.g. `Closed { reopen_day: u32 }`), which the pre-0.116 envelope silently lost.
 /// Use [`load_migrated`] to load and automatically upgrade old saves.
-///
-/// One constraint remains: [`SaveMigrator`] steps operate on a [`ron::Value`], which cannot
-/// represent enum variants — so a save that still needs **migrating** cannot carry them through
-/// the steps (see [`load_migrated`]). Keep enum-carrying fields stable across schema versions,
-/// or mirror them into structs while a migration is pending.
+/// Enums also survive migration; see [`SaveMigrator`] for how a step sees them.
 ///
 /// On wasm the encrypted envelope is hex-encoded into `localStorage` (see [`save_with_key`]).
 pub fn save_versioned<T: Serialize>(path: &Path, version: u32, data: &T) -> Result<(), SaveError> {
@@ -661,15 +696,15 @@ pub fn save_versioned_with_key<T: Serialize>(
 /// When the stored version already **equals** the current version (no steps to run), the
 /// payload deserializes straight from its stored RON text with full serde fidelity — including
 /// data-carrying enum variants (EW-006). When steps **do** run, the payload passes through the
-/// [`ron::Value`] the steps operate on, which cannot represent enum variants — an enum-carrying
-/// payload that needs migrating fails with a RON error instead of round-tripping (see
-/// [`save_versioned`] for the workaround). Saves written before 0.116 (the tree envelope) load
-/// via the legacy path unchanged.
+/// [`ron::Value`] the steps operate on, with enum variants carried as the marker maps described
+/// on [`SaveMigrator`]. Saves written before 0.116 (the tree envelope) load via the legacy path
+/// unchanged.
 ///
 /// # Errors
 ///
 /// - [`SaveError::Unsupported`] if the stored version is **newer** than
-///   `migrator.current_version()` (save written by a future build).
+///   `migrator.current_version()`, or the envelope format is unknown (save written by a future
+///   build).
 /// - [`SaveError::Corrupted`] / [`SaveError::Ron`] / [`SaveError::Io`] for the
 ///   usual decrypt or parse failures.
 ///
@@ -697,7 +732,7 @@ pub fn load_migrated_with_key<T: DeserializeOwned>(
     if stored > current {
         return Err(SaveError::Unsupported);
     }
-    let value = match (envelope.format, envelope.data) {
+    match (envelope.format, envelope.data) {
         // Text envelope (0.116+): the payload is RON text. With no pending migration steps,
         // deserialize `T` straight from the text — no ron::Value hop, so data-carrying enum
         // variants round-trip (EW-006).
@@ -705,22 +740,27 @@ pub fn load_migrated_with_key<T: DeserializeOwned>(
             if stored == current {
                 return ron::from_str::<T>(&text).map_err(|e| SaveError::Ron(e.to_string()));
             }
-            // Migration steps operate on ron::Value (see [`SaveMigrator`]), so the hop — and
-            // its enum limitation — still applies to saves that need migrating.
-            ron::from_str::<ron::Value>(&text).map_err(|e| SaveError::Ron(e.to_string()))?
+            // Migration steps operate on ron::Value (see [`SaveMigrator`]), which cannot
+            // represent enum variants, so they travel through it as marker maps.
+            let value = migrate_value::parse(&text).map_err(|e| SaveError::Ron(e.to_string()))?;
+            migrate_value::from_value(migrator.migrate(value, stored))
+                .map_err(|e| SaveError::Ron(e.to_string()))
         }
         // A text-format envelope whose payload is not a string was tampered with.
-        (ENVELOPE_FORMAT_TEXT, _) => return Err(SaveError::Corrupted),
+        (ENVELOPE_FORMAT_TEXT, _) => Err(SaveError::Corrupted),
         // Legacy tree envelope (pre-0.116 save) — the historical path.
-        (_, value) => value,
-    };
-    let migrated = migrator.migrate(value, stored);
-    // Drive serde deserialization directly from the ron::Value tree — avoids the struct-syntax
-    // round-trip issue where re-serialising a Value::Map produces `{"field": value}` instead of
-    // the `(field: value)` syntax RON expects for named structs.
-    migrated
-        .into_rust::<T>()
-        .map_err(|e| SaveError::Ron(e.to_string()))
+        //
+        // Drive serde deserialization directly from the ron::Value tree — avoids the
+        // struct-syntax round-trip issue where re-serialising a Value::Map produces
+        // `{"field": value}` instead of the `(field: value)` syntax RON expects for named
+        // structs.
+        (ENVELOPE_FORMAT_LEGACY, value) => migrator
+            .migrate(value, stored)
+            .into_rust::<T>()
+            .map_err(|e| SaveError::Ron(e.to_string())),
+        // A format written by a newer build: reading it as a legacy tree would misread it.
+        _ => Err(SaveError::Unsupported),
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

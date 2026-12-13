@@ -551,3 +551,42 @@ fn the_gpu_reload_list_skips_failed_reloads_and_adds_refreshed_keys() {
     assert_eq!(list, ["a.png", "c.ron", "d.png"]);
     assert!(refreshed.is_empty(), "refreshed keys are consumed");
 }
+
+/// An image loaded in the background is watched like a synchronously loaded one, so an edit on
+/// disk reaches the cache.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_async_loaded_image_hot_reloads_after_an_edit() {
+    use std::time::{Duration, Instant};
+
+    let dir = scratch_dir("async-watch");
+    let path = dir.join("hero.png");
+    std::fs::write(&path, png_bytes(1, 1)).unwrap();
+
+    let mut server = AssetServer::new();
+    let handle = server.load_image_async(&path);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.load_state(&handle) == AssetLoadState::Loading {
+        server.poll_async_completions();
+        assert!(Instant::now() < deadline, "async load never completed");
+        std::thread::yield_now();
+    }
+    assert_eq!(server.load_state(&handle), AssetLoadState::Loaded);
+
+    // Rewrite until the watcher delivers: an OS watcher may not be armed for the first write.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut next_write = Instant::now();
+    let mut width = 1;
+    while width != 2 && Instant::now() < deadline {
+        if Instant::now() >= next_write {
+            std::fs::write(&path, png_bytes(2, 2)).unwrap();
+            next_write = Instant::now() + Duration::from_millis(500);
+        }
+        server.poll_reloads();
+        width = server.get_image(&handle).map_or(0, |i| i.width);
+        std::thread::yield_now();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+
+    assert_eq!(width, 2, "the edit never reached the async-loaded image");
+}
