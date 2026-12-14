@@ -228,7 +228,7 @@ in the table below. The ECS efficiency and follow-up reviews, renderer review, U
 2026-08-28 editor review are closed; their sections retain the evidence rather than a work queue.
 The 2026-09-01 timing review records a lost list, not actionable items.
 
-**New 2026-12-08: a grouped review of the remaining `src/` is under way** —
+**The 2026-12-08 grouped review of the remaining `src/` is complete — every row is closed, accepted or pinned (v0.160.0–v0.172.0)** —
 `plans/2026-12-08-subsystem-review-plan.md`. Filed below, one section per group (fix-now /
 backlog): 1 save/asset/data 11/6, 2 app core 16/4, 3 network 6/6, 4 input 5/10, 5
 physics/collision 3/10, 6 map/pathing 2/12, 7 game logic 3/12, 8 animation 2/11, 9 effects +
@@ -331,23 +331,23 @@ delete and component copy now refuse with a toast; delete is all or nothing (tes
 `a_duplicate_that_cannot_be_recorded_is_cancelled`,
 `a_failed_component_copy_empties_the_clipboard_and_toasts`).
 
-**Fix now — wrong behaviour (11)**
+**Fix now — wrong behaviour (11) — all closed in v0.160.0**
 
 | Item | Where | What settles it |
 |---|---|---|
-| *(re-read)* **Plain RON writes are not atomic.** `write_ron` calls `fs::write` straight onto the target, so a failure after truncation (disk full) leaves a partial scene/prefab and no previous version. `DataTable::save` has the same shape. The encrypted path already stages through a temp file and renames. | `src/save.rs:203`, `src/data_table.rs:191` | Unit test: injected partial-write failure must leave the previous content intact |
-| *(re-read)* **The staging name is fixed (`<path>.tmp`).** Two concurrent saves to one slot share the temp file, so one can rename it while the other is still writing; an existing unrelated `slot.tmp` is overwritten. Low likelihood. | `src/save.rs:150` | Unit test: sibling `.tmp` preserved; unique temp name per write |
-| **`DataTable::save` writes where it was not loaded from.** Loaded from `/content/items.ron` via the asset root, it keeps `"items.ron"`, saves into the working directory and clears `dirty`; the next reload reads the root copy and the edits appear lost. | `src/data_table.rs:191` | Unit test with distinct root and working-directory files |
-| *(re-read)* **A pinned-root miss falls back to the working directory.** `resolve_in` returns the path unchanged when no root has it, and the caller's read then succeeds against `./items.ron`. ⚠️ The doc says the unchanged return is deliberate (so the error names the requested path) — **decide whether root isolation is a contract before treating this as a bug.** | `src/asset_path.rs:276` | Maintainer decision, then a unit test asserting a pinned-root miss cannot read the cwd copy |
-| **Image cache-key canonicalisation beats root precedence.** `asset_key` makes a working-directory `assets/hero.png` absolute before `resolve`, which passes absolute paths through — the wrong image loads despite an explicit root. | `src/asset.rs:251` | Unit test with two distinguishable images |
-| *(re-read)* **Scene load accepts hierarchy cycles.** Pass 2 calls `hierarchy::attach`, which rejects only self-attachment; `A.parent = B, B.parent = A` loads, and any later descendant walk or subtree delete never terminates. | `src/prefab.rs:416`, `src/hierarchy.rs:54` | Unit test: cycle rejected (bound the repro before calling the traversal) |
-| *(re-read)* **`TextureAtlas::uv_rect` overflows `cols * rows` in `u32`.** 65,536 × 65,536 panics in debug; in release it wraps to 0 and every index maps to tile 0 (the `total == 0` guard hides it). | `src/atlas.rs:30` | Unit test, debug and release |
-| **A hot-reload decode error takes the initial-load failure path.** A half-written image during editing calls `record_failure`: strict mode panics despite its documented hot-reload exemption; non-strict replaces the last good image with magenta. | `src/asset/hot_reload.rs:52` | Unit test: corrupt a previously valid image, inject a reload event, both modes |
-| **A failed image load is cached and never retried.** A transient browser fetch failure returns the cached failed handle forever; native corrupt loads are cached but not watched; the async cache check returns failed entries unchanged. | `src/asset/image_loading.rs:20` | Unit test (native repaired file); browser job for fail-then-succeed |
-| **On wasm, two `AssetServer`s share one completion queue.** Whichever polls first drains the other's results, leaving the other's handle `Loading` forever. Native channels are per-server — cfg drift. | `src/asset/async_loading.rs:98` | Browser job with two servers |
-| **`RonRegistry::insert` keeps the old file binding.** `load("config", path)` then `insert("config", v)`: editing the old file overwrites `v`. | `src/ron_registry.rs:65` | Unit test: load → insert → reload |
+| ~~*(re-read)* **Plain RON writes are not atomic.** `write_ron` calls `fs::write` straight onto the target, so a failure after truncation (disk full) leaves a partial scene/prefab and no previous version. `DataTable::save` has the same shape. The encrypted path already stages through a temp file and renames.~~ | `src/save.rs:203`, `src/data_table.rs:191` | Unit test: injected partial-write failure must leave the previous content intact |
+| ~~*(re-read)* **The staging name is fixed (`<path>.tmp`).** Two concurrent saves to one slot share the temp file, so one can rename it while the other is still writing; an existing unrelated `slot.tmp` is overwritten. Low likelihood.~~ | `src/save.rs:150` | Unit test: sibling `.tmp` preserved; unique temp name per write |
+| ~~**`DataTable::save` writes where it was not loaded from.** Loaded from `/content/items.ron` via the asset root, it keeps `"items.ron"`, saves into the working directory and clears `dirty`; the next reload reads the root copy and the edits appear lost.~~ | `src/data_table.rs:191` | Unit test with distinct root and working-directory files |
+| ~~*(re-read)* **A pinned-root miss falls back to the working directory.** `resolve_in` returns the path unchanged when no root has it, and the caller's read then succeeds against `./items.ron`. ⚠️ The doc says the unchanged return is deliberate (so the error names the requested path) — **decide whether root isolation is a contract before treating this as a bug.**~~ | `src/asset_path.rs:276` | Maintainer decision, then a unit test asserting a pinned-root miss cannot read the cwd copy |
+| ~~**Image cache-key canonicalisation beats root precedence.** `asset_key` makes a working-directory `assets/hero.png` absolute before `resolve`, which passes absolute paths through — the wrong image loads despite an explicit root.~~ | `src/asset.rs:251` | Unit test with two distinguishable images |
+| ~~*(re-read)* **Scene load accepts hierarchy cycles.** Pass 2 calls `hierarchy::attach`, which rejects only self-attachment; `A.parent = B, B.parent = A` loads, and any later descendant walk or subtree delete never terminates.~~ | `src/prefab.rs:416`, `src/hierarchy.rs:54` | Unit test: cycle rejected (bound the repro before calling the traversal) |
+| ~~*(re-read)* **`TextureAtlas::uv_rect` overflows `cols * rows` in `u32`.** 65,536 × 65,536 panics in debug; in release it wraps to 0 and every index maps to tile 0 (the `total == 0` guard hides it).~~ | `src/atlas.rs:30` | Unit test, debug and release |
+| ~~**A hot-reload decode error takes the initial-load failure path.** A half-written image during editing calls `record_failure`: strict mode panics despite its documented hot-reload exemption; non-strict replaces the last good image with magenta.~~ | `src/asset/hot_reload.rs:52` | Unit test: corrupt a previously valid image, inject a reload event, both modes |
+| ~~**A failed image load is cached and never retried.** A transient browser fetch failure returns the cached failed handle forever; native corrupt loads are cached but not watched; the async cache check returns failed entries unchanged.~~ | `src/asset/image_loading.rs:20` | Unit test (native repaired file); browser job for fail-then-succeed |
+| ~~**On wasm, two `AssetServer`s share one completion queue.** Whichever polls first drains the other's results, leaving the other's handle `Loading` forever. Native channels are per-server — cfg drift.~~ | `src/asset/async_loading.rs:98` | Browser job with two servers |
+| ~~**`RonRegistry::insert` keeps the old file binding.** `load("config", path)` then `insert("config", v)`: editing the old file overwrites `v`.~~ | `src/ron_registry.rs:65` | Unit test: load → insert → reload |
 
-**Backlog (7) — six closed in v0.167.0; open: image path aliases**
+**Backlog (7) — six closed in v0.167.0, image path aliases in v0.169.0; none open**
 
 | Item | Where | What settles it |
 |---|---|---|
@@ -541,7 +541,7 @@ the order.
 | ~~*(re-read)* **`TriggerZone` reads its centre from local `Transform.position`.** `CollisionGrid` was fixed for exactly this (`grid.rs:128-136`) and uses `GlobalTransform`; zones were not. A child "aggro" zone stays near the origin instead of following its parent.~~ **DONE v0.162.0** — `GlobalTransform`, falling back to `Transform`. Test `child_zone_follows_its_global_transform` | `src/trigger_zone.rs:182` | Unit test: child zone with `GlobalTransform` (500, 500) fires `Entered` for a target beside it |
 | ~~*(re-read)* **`CollisionGrid` does not validate cell size or collider size.** Cell 0 or a radius of `1e30`/inf turns `floor() as i32` into `i32::MIN/MAX`, and the `col_min..=col_max` loops run ~2³²×2³² times; `candidates_in_aabb` the same. `CollisionGridSystem::new(0.0)` or a RON zone with `Circle(radius: 1e30)` hangs the game while memory grows.~~ **DONE v0.162.0** — bad cell size → 128; colliders over 1,024 cells on an `oversized` list; malformed colliders skipped (`Collider::is_well_formed`). Tests `degenerate_cell_size_does_not_hang`, `huge_collider_does_not_hang_and_is_still_found`, `huge_query_does_not_hang`, `inverted_bounds_do_not_hang`, `malformed_colliders_are_skipped_and_queries_do_not_panic` | `src/collision/grid.rs:145-154, 176-205`, `CollisionGridSystem::new` `:231` | Unit test. Hang-shaped — bound the repro outside the repo first (gotcha 1) |
 
-**Backlog (10) — four closed in v0.162.0, one not a bug; open: three unmeasured costs**
+**Backlog (10) — four closed in v0.162.0, one not a bug, the rest closed or accepted in v0.168.0/v0.170.0; none open**
 
 | Item | Where | What settles it |
 |---|---|---|
@@ -582,7 +582,7 @@ pathfinding from a wall/off-map start is `None`; Seek/Arrive stop on the target.
 | ~~*(re-read)* **`bump_generation` after an `origin`/`tile_size` change does not rebuild.** When no cell value changed, the system hits `continue` before repositioning and without updating `cached_generation` — against the doc's promise (`mod.rs:191-196`). Tiles stay put, and since the generation never matches again, every later frame clones the whole grid twice (`system.rs:194-202, 324`). `projection` and `z` changes the same. The games only use `set_tile`, so none hits it.~~ **DONE v0.163.0** — layout inputs stored and compared. Tests `origin_change_with_bump_generation_moves_tiles`, `bare_bump_generation_records_the_stamp` | `src/tilemap/system.rs:341-343` | Unit test: run, change `origin`, `bump_generation`, run — tile `Transform`s moved |
 | ~~*(re-read)* **FOV radius is unbounded.** `radius * radius` overflows `i32` from 46,341 (debug panic), and the scan runs to `radius` regardless of map size, so a large radius on a 5×5 map effectively hangs.~~ **DONE v0.163.0** — depth clamped to the map, radius² in `i64`. Test `huge_radius_on_small_map_returns` (child process) | `src/fov.rs:270-271` | Unit test: `FovMap::new(5,5).compute(IVec2::ZERO, 50_000)` returns. Hang-shaped — bound the repro first (gotcha 1) |
 
-**Backlog (12) — eight closed in v0.163.0, two pinned as-is; open: tile-animation per-frame `Vec` (unmeasured)**
+**Backlog (12) — eight closed in v0.163.0, two pinned as-is, the rest in v0.170.0/v0.171.0; none open**
 
 | Item | Where | What settles it |
 |---|---|---|
@@ -633,7 +633,7 @@ nothing per frame (read-derived from rhai's tuple `FuncArgs`).
 | ~~*(re-read)* **A repeating timer fires once per frame however many periods passed** — the rest are discarded by `%`, and there is no count API. The test `repeating_catches_up_…` only bounds `elapsed`. A 2 s hitch in `survivor_game` fires one shot where several were due; spawns the same.~~ **DONE v0.164.0** — new `times_finished()` (saturating); `survivor_game` shooting uses it. Tests `repeating_counts_every_period_in_a_long_tick`, `tiny_duration_count_saturates_instead_of_falling_back_to_one` | `src/timer.rs:49-57` | Unit test: `repeating(1.0)`, `tick(3.5)` → 3 fires |
 | ~~*(re-read)* **Script top-level statements run on every call.** rhai 1.25's `call_fn` defaults to `eval_ast: true`, so top-level code runs before `on_start` and before every `on_update` — a top-level `spawn_entity();` spawns every frame, `bb_set_int("hp", 100);` resets hp every frame.~~ **DONE v0.164.0** — top level once, bindings preserved; import/`global::` limit above. Tests `top_level_statements_run_once_not_every_frame`, `top_level_variable_persists_into_callbacks_across_frames`, `top_level_const_is_visible_in_callbacks_across_frames`, `top_level_const_of_a_transport_name_does_not_panic_the_host`, `hot_reload_drops_old_startup_bindings_before_syncing_transforms` | `src/scripting/execution.rs:113, 116-122, 304` | Unit test: top-level `spawn_entity();`, 3 frames, count spawns |
 
-**Backlog (12) — nine closed in v0.164.0, one pinned as-is; open: the two unmeasured per-frame costs**
+**Backlog (12) — nine closed in v0.164.0, one pinned as-is, the two per-frame costs measured in v0.171.0; none open**
 
 | Item | Where | What settles it |
 |---|---|---|
@@ -676,7 +676,7 @@ a state whose clip is already playing restarts it; crossfades now emit the incom
 | ~~*(re-read)* **A crossfaded self-transition does not restart the clip.** With `crossfade_dur > 0` the state machine calls `play_with_crossfade` before the `self_transition` branch, and that returns early for the same clip — the instant-transition fix never reached the crossfade path. `attack → attack` on `AnimationEnd` with a 0.1 s fade plays once, freezes on the last frame, and re-fires the transition every frame. Two different states sharing one clip have the same problem on the instant path.~~ **DONE v0.164.1** — same-clip transitions restart before the crossfade branch. Tests `crossfaded_self_transition_restarts_the_clip`, `different_states_sharing_a_clip_restart_it` | `src/animation/state_machine.rs:517-521`, `player.rs:118-120` | Unit test: one-shot clip, crossfaded self-transition, `current_frame` returns to 0 |
 | ~~*(re-read)* **`f32::clamp(0.0, duration)` panics on a negative or NaN skeletal clip duration** — loaded data with `duration: -1.0, looping: false` panics `SkeletalAnimationSystem` on the first frame.~~ **DONE v0.164.1** — duration floored at 0. Test `negative_or_nan_duration_does_not_panic` | `src/skeletal.rs:233` | Unit test: duration -1 does not panic |
 
-**Backlog (11) — eight closed in v0.164.1; open: the three unmeasured per-frame costs**
+**Backlog (11) — eight closed in v0.164.1, the three per-frame costs measured in v0.171.0; none open**
 
 | Item | Where | What settles it |
 |---|---|---|
@@ -724,7 +724,7 @@ overwrote slots on rollover.
 | ~~*(re-read)* **Data-driven `Flash` re-adds `HitFlash` on every event**, and `HitFlash` captures the sprite's *current* colour as its base on first run — so a re-flash mid-fade records a half-white base. Repeated hits (standing in a damage zone) leave the sprite permanently white. Both games guard with `get::<HitFlash>().is_none()` (`survivor_game.rs:699`, `platformer_game.rs:617`); the data path does not.~~ **DONE v0.165.0** — `add_or_retrigger` keeps the base. Test `reflash_mid_fade_restores_original_color` | `src/effect.rs:191-192`, `hit_flash.rs:119` | Unit test: re-apply mid-fade, run out, colour restored |
 | ~~*(re-read)* **Nine-slice borders larger than the panel overflow it.** Only the centre collapses to 0; the borders keep full size and are laid out from the left, so a 100-wide panel with 80 borders draws from −50 to 110. The test checks only positive sizes. Reachable by shrinking `rpg_quest_game`'s dialogue panel.~~ **DONE v0.165.0** — `fit_borders`. Test `oversized_borders_stay_inside_the_panel` | `src/nine_slice.rs:106-108, 118-120` | Unit test: every sub-quad within `[-w/2, w/2]` |
 
-**Backlog (9) — five closed in v0.165.0, two investigated; open: measurer DPR/hinting, per-frame allocations**
+**Backlog (9) — five closed in v0.165.0, two investigated, the rest measured or accepted in v0.171.0; none open**
 
 | Item | Where | What settles it |
 |---|---|---|
