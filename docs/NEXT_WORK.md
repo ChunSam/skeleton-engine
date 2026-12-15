@@ -228,6 +228,14 @@ in the table below. The ECS efficiency and follow-up reviews, renderer review, U
 2026-08-28 editor review are closed; their sections retain the evidence rather than a work queue.
 The 2026-09-01 timing review records a lost list, not actionable items.
 
+**A 2D feature-gap plan is proposed, not started (2026-12-14)** —
+`plans/2026-12-14-2d-feature-gaps-plan.md`. Requested by the maintainer; eight candidates, led by
+physics on wasm, browser gamepads and persistent rebinding. Each starts with the measurement that
+could kill it, and its *Decisions for the maintainer* section is unanswered: no dependency or public
+API change is approved yet. ⚠️ The "rapier2d has no wasm backend" line above is contradicted by a
+standalone probe that **compiled** 0.22 for `wasm32-unknown-unknown`; running it in a browser is
+still untested, so item 1 owns correcting that prose.
+
 **The 2026-12-08 grouped review of the remaining `src/` is complete — every row is closed, accepted or pinned (v0.160.0–v0.172.0)** —
 `plans/2026-12-08-subsystem-review-plan.md`. Filed below, one section per group (fix-now /
 backlog): 1 save/asset/data 11/6, 2 app core 16/4, 3 network 6/6, 4 input 5/10, 5
