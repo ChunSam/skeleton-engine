@@ -64,7 +64,7 @@ shared parser dependency, additive API and v0.173.0 release. Independent review 
 within one integrated branch/PR. No public API removal or large unrelated refactor is included.
 Unavailable hardware blocks a hardware-support claim, not independent work on another candidate.
 
-**Current work:** PR/CI and merge. See the results document for per-candidate
+**CI and merge status:** [PR #605](https://github.com/ChunSam/skeleton-engine/pull/605). See the results document for per-candidate
 outcomes, independent review fixes, and deferred hardware/measurement evidence.
 
 ## Phasing, in recommended order

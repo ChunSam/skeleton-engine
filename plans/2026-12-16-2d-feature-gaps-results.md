@@ -1,6 +1,7 @@
 # 2D feature gaps — implementation and review evidence
 
-Status: implementation, independent reviews and local verification complete; PR CI/merge pending.
+Status: implementation, independent reviews and local verification complete.
+CI and merge status: [PR #605](https://github.com/ChunSam/skeleton-engine/pull/605).
 Release: v0.173.0. Scope: the eight candidates in the 2026-12-14 plan, authorized on 2026-12-16.
 
 | Candidate | Outcome | Acceptance evidence |
@@ -81,4 +82,4 @@ comment edit; it was not counted as passing. The final successful invocation use
 A later full run found the private rustdoc link; after correction the full gate passed.
 Required branch-protection contexts were read live: eight contexts match the eight existing CI
 job names. New browser checks are steps in the existing job, with no protection changes.
-PR CI and merge are pending.
+CI and merge status are tracked in [PR #605](https://github.com/ChunSam/skeleton-engine/pull/605).

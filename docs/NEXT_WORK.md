@@ -232,7 +232,8 @@ The 2026-09-01 timing review records a lost list, not actionable items.
 `plans/2026-12-14-2d-feature-gaps-plan.md` tracks the scope and execution evidence. Physics on
 wasm, standard browser gamepads, RPG persistent controls, Tiled/Aseprite imports and swept grid
 hits are implemented. Separate review sessions found and prompted fixes for stale targets,
-stale browser verdicts, long-segment precision and unbounded animation expansion. Local integrated checks passed; PR CI and merge remain pending. Editor export roundtrips and physical gamepad behavior are not
+stale browser verdicts, long-segment precision and unbounded animation expansion. Local integrated checks passed; CI and merge status are tracked in
+[PR #605](https://github.com/ChunSam/skeleton-engine/pull/605). Editor export roundtrips and physical gamepad behavior are not
 verified. General fixed scheduling is deferred after the current netplay accumulator passed
 partition probes; haptics waits for a supported Windows/Linux device.
 
