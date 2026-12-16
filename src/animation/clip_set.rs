@@ -23,6 +23,8 @@
 //! )
 //! ```
 
+mod aseprite;
+pub use aseprite::AsepriteError;
 use std::collections::HashMap;
 
 use serde::Deserialize;

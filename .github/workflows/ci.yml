@@ -328,6 +328,9 @@ jobs:
           # The RPG's real versioned save schema over localStorage, across page reloads:
           # quest restoration, v0 migration, AEAD tamper rejection and deletion.
           SMOKE_PORT=8093 SMOKE_DBG=9313 ./scripts/rpg_save_web_smoke.sh
+          # Physics and input through the shipped browser game loops.
+          SMOKE_PORT=8094 SMOKE_DBG=9314 ./scripts/platformer_physics_web_smoke.sh
+          SMOKE_PORT=8095 SMOKE_DBG=9315 ./scripts/survivor_pad_web_smoke.sh
 
   # ── Windows 빌드 ──────────────────────────────────────────────────────────
   # The other jobs are ubuntu/wasm only, so nothing here ever compiled the DX12

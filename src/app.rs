@@ -339,7 +339,6 @@ impl App {
         app.register_persistent::<crate::ui::FocusRingStyle>();
         app.register_persistent::<crate::ui::StickNavConfig>();
         app.register_persistent::<crate::resources::FrameConfig>();
-        #[cfg(not(target_arch = "wasm32"))]
         app.register_persistent::<crate::physics::PhysicsTimestep>();
         // Not engine-inserted, but engine-read every frame — and losing this one does not revert a
         // value, it silently switches letterboxing off and stretches a fixed-aspect layout.

@@ -544,6 +544,11 @@ impl ApplicationHandler for App {
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_gilrs();
 
+        #[cfg(target_arch = "wasm32")]
+        if let Some(state) = self.world.resource_mut::<GamepadState>() {
+            crate::input::gamepad_web::poll(state);
+        }
+
         // macOS: gilrs is blind to GameController-claimed pads, so poll that framework instead.
         #[cfg(target_os = "macos")]
         if let Some(state) = self.world.resource_mut::<GamepadState>() {

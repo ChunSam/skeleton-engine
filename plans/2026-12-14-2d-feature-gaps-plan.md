@@ -1,8 +1,71 @@
 # 2D feature gaps — eight candidates against the five games
 
-> Status: **proposed 2026-12-14, not started**. Read against `09284a6`. One row ≈ one PR if
-> its first measurement survives. The board gate is paused (`docs/NEXT_WORK.md:209`).
-> No dependency, release or public API decision below has been made.
+> Status: **implemented and reviewed 2026-12-16; local verification passed**.
+> [Results and limits](2026-12-16-2d-feature-gaps-results.md) supersede the original proposal
+> below, which was read against `09284a6`. The board gate remains paused.
+
+## Execution plan — 2026-12-16
+
+Planning and subsequent implementation authorized on 2026-12-16. This section turns the
+eight candidates below into delivery milestones. The detailed rows remain the technical
+scope and acceptance criteria. Proposed signatures are design sketches, not frozen contracts.
+Targeted source checks at `1d4842d` reconfirmed native-only Rapier/gilrs dependencies and
+physics exports, existing tile line of sight, and netplay's existing input accumulator.
+The earlier build/browser claims below were not rerun for this planning update.
+
+**Goal.** Make the existing five games usable across their intended platforms, preserve
+player controls across restarts, then shorten the path from authored assets to playable games.
+Extend the existing examples; each delivered feature needs observable gameplay evidence.
+
+| Milestone | Deliverable and order | Exit condition | Initial budget |
+|---|---|---|---|
+| M1 — platform and controls | #1 platformer browser physics → #2 survivor browser pad → #3 RPG rebinding and persistence | Browser jump/land and switch passage work; pad hold/release/disconnect work; a changed RPG binding survives a fresh app/page load and reset restores defaults | 6–9 work sessions |
+| M2 — authored content | #4 one Tiled puzzle board → #5 named Aseprite platformer clips | A real editor export loads, the puzzle route/edit/undo works, and imported animation reaches jump/fall/land with correct UVs and timing | 4–5 work sessions |
+| M3 — demonstrated gaps | Probe #6 swept hits, then #7 fixed ticks; probe #8 haptics only with suitable hardware | Each probe either reproduces a gameplay need and earns implementation, or records a concrete reason to defer | Estimate after each probe |
+
+M1 and M2 total **10–14 work sessions**, an initial scope estimate rather than a delivery-date
+promise. Re-estimate after each first-session probe. M3 is excluded from that total; eight
+candidates do not imply eight features must ship. #2 can proceed if #1 is blocked. #3's native
+path can proceed independently, but browser pad acceptance waits for #2. #5 shares #4's parser
+decision; if #4 stops at offline conversion, #5 must justify its parser separately.
+
+### Work packet for each candidate
+
+1. **Probe.** Reproduce the limitation through its named game or real exported asset. Record
+   the baseline, command, observed result and cheapest alternative. Stop if the current engine
+   already meets the need. The detailed row below specifies what would invalidate the proposal.
+2. **Small playable slice.** Implement only the accepted subset and connect it to normal game
+   controls. Preserve native behavior, explicit system ordering, scene/session resource lifetime
+   and reusable frame scratch storage. Keep errors visible in the example.
+3. **Evidence.** Extend the existing selftest and relevant browser smoke. Deliberately break
+   the changed path and confirm its assertion fails, then restore and rerun. Run `verify.sh`
+   for source changes; collect device/windowed evidence separately as specified below.
+4. **Reviewable delivery.** Update exports, module map, controls/help and backlog status.
+   Record tested platforms, skipped checks and remaining restrictions. A work packet is roughly
+   one review unit; do not stage, commit, push or open a PR as part of planning alone.
+
+### Proposed choices and decision points
+
+- **Physics:** probe the locked Rapier version first. Measure clean build time, compressed
+  bundle size and actual browser startup/stepping before choosing default versus opt-in wasm
+  physics. No size/performance budget has been agreed; present measured deltas for that choice.
+- **Input:** probe the locked gilrs web backend first, retain the macOS backend, and share slot
+  and dead-zone policy. Start rebinding with keys/buttons and stored overrides so new defaults
+  can survive upgrades; settle stable action IDs, conflicts and migration before fixing the schema.
+- **Assets:** use finite orthogonal Tiled JSON and Aseprite array JSON as the first supported
+  subsets. Reject unsupported input explicitly. Obtain real exports before deciding whether a
+  runtime parser is warranted; a shared `serde_json` addition remains a dependency decision.
+- **Conditional features:** #6 needs a reproduced missed hit; #7 needs evidence that the existing
+  accumulator/Timer is insufficient, and two interleaved systems before a scheduler; #8 needs a
+  verified Windows/Linux device and user-authorized pulse. Otherwise leave the row deferred.
+
+The subsequent implementation-and-merge request authorizes the planned dependency target moves,
+shared parser dependency, additive API and v0.173.0 release. Independent review units are retained
+within one integrated branch/PR. No public API removal or large unrelated refactor is included.
+Unavailable hardware blocks a hardware-support claim, not independent work on another candidate.
+
+**Current work:** PR/CI and merge. See the results document for per-candidate
+outcomes, independent review fixes, and deferred hardware/measurement evidence.
 
 ## Phasing, in recommended order
 

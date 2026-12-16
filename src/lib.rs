@@ -42,7 +42,6 @@ pub mod nine_slice;
 pub mod parallax;
 pub mod particle;
 pub mod pathfinding;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod physics;
 pub mod pool;
 pub mod prefab;
@@ -151,7 +150,7 @@ pub use hierarchy::{
 };
 pub use history::History;
 pub use hit_flash::{HitFlash, HitFlashSystem};
-pub use input::AxisBinding;
+pub use input::{AxisBinding, Binding, BindingCapture, BindingError, BindingProfile};
 pub use input::{GamepadAxis, GamepadButton, GamepadState, InputMap, InputState, TouchState};
 pub use input_buffer::{InputBuffer, DEFAULT_BUFFER_SECS, DEFAULT_COYOTE_SECS, TAKEOFF_GRACE_SECS};
 pub use input_script::{
@@ -177,7 +176,6 @@ pub use pathfinding::{
     find_path, find_path_bounded, find_path_diagonal, find_path_diagonal_bounded, PathGrid,
     MAX_PATH_GRID_CELLS,
 };
-#[cfg(not(target_arch = "wasm32"))]
 pub use physics::{
     despawn_with_body, release_physics, sync_tilemap_entity_colliders, BodyHandle,
     CharacterController, ColliderHandle, CollisionEvent, CollisionGroups, JointHandle, PhysicsBody,
@@ -209,6 +207,7 @@ pub use zone_effect::{
 };
 // par_query_for_each / par_query_map / par_query2_for_each / par_query2_map are
 // World methods, so they are accessible via the World re-export (no separate re-export needed)
+pub use animation::AsepriteError;
 pub use reflect::{Reflect, ReflectValue};
 pub use renderer::texture::TextureError;
 pub use renderer::{
@@ -236,8 +235,8 @@ pub use steering::{Arrive, Flee, Seek, SteeringSystem, SteeringVelocity, Wander}
 pub use text_measure::{measure_text, measure_text_wrapped, text_measurer, TextMeasurer};
 pub use tilemap::{
     compute_tile_mask, compute_tile_mask_typed, AnimatedTileCell, AnimatedTileSystem, AutotileMode,
-    Neighborhood, TerrainRule, TileAnimation, TileAnimationSet, Tilemap, TilemapAtlas,
-    TilemapAutotile, TilemapProjection, TilemapSystem, DEFAULT_TILE_ANIM_STAGGER,
+    Neighborhood, TerrainRule, TileAnimation, TileAnimationSet, TiledLayer, TiledMapError, Tilemap,
+    TilemapAtlas, TilemapAutotile, TilemapProjection, TilemapSystem, DEFAULT_TILE_ANIM_STAGGER,
 };
 pub use timeline::{CameraTarget, Keyframe, Timeline, TimelineSystem, Track};
 pub use timer::Timer;
@@ -376,3 +375,5 @@ pub fn run_demo() {
     app.add_system(DemoSystem);
     app.run();
 }
+
+pub use collision::{SegmentHit, SegmentScratch};

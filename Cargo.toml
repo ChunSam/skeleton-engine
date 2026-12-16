@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name        = "skeleton-engine"
-version     = "0.172.0"
+version     = "0.173.0"
 edition     = "2021"
 description = "Lightweight 2D game engine — wgpu rendering, custom ECS, rapier2d physics"
 repository  = "https://github.com/ChunSam/skeleton-engine"
@@ -83,6 +83,8 @@ name = "wasm_failpaths_echo_server"
 path = "examples/wasm_failpaths/echo_server.rs"
 
 [dependencies]
+serde_json = "1"
+rapier2d    = { version = "0.22", features = ["default"] }
 winit    = "0.30.13"
 wgpu     = { version = "29", features = ["webgl"] }
 glam     = { version = "0.28", features = ["serde"] }
@@ -127,7 +129,6 @@ env_logger = { version = "0.11", default-features = false }
 
 # ── 네이티브 전용 (OS API 의존) ──────────────────────────────────────────────
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rapier2d    = { version = "0.22", features = ["default"] }
 rodio       = { version = "0.22", default-features = false, features = ["playback", "wav", "vorbis", "mp3"] }
 dirs        = "5"
 gilrs       = "0.11"
@@ -153,6 +154,7 @@ wasm-bindgen          = "0.2"
 wasm-bindgen-futures  = "0.4"
 js-sys                = "0.3"
 web-sys               = { version = "0.3", features = [
+    "Navigator", "Gamepad", "GamepadButton", "GamepadMappingType",
     "Window", "Performance", "HtmlCanvasElement", "Document", "Element",
     "WebSocket", "MessageEvent", "CloseEvent", "ErrorEvent", "BinaryType",
     "Response", "Headers", "Storage",

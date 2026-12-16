@@ -36,11 +36,12 @@
 
 use engine::{
     AmbientLight, App, Camera, Collider, CollisionGridSystem, CollisionLayer, Color, DebugDraw,
-    DrawText, Entity, FloatingText, FloatingTextSystem, HitFlash, HitFlashSystem, InputState,
-    KeyCode, LightingConfig, ParticleBurst, ParticleEmitter, ParticleSystem, PointLight, Pool,
-    PostProcessConfig, ProfilerData, Rng, Seek, ShouldQuit, SpatialGrid, Sprite, SpriteTrail,
-    SpriteTrailSystem, SteeringSystem, SteeringVelocity, System, SystemConfig, TextQueue, Timer,
-    Tonemap, Transform, Wander, WindowConfig, World, YSort, YSortSystem,
+    DrawText, Entity, FloatingText, FloatingTextSystem, GamepadAxis, GamepadButton, GamepadState,
+    HitFlash, HitFlashSystem, InputState, KeyCode, LightingConfig, ParticleBurst, ParticleEmitter,
+    ParticleSystem, PointLight, Pool, PostProcessConfig, ProfilerData, Rng, Seek, ShouldQuit,
+    SpatialGrid, Sprite, SpriteTrail, SpriteTrailSystem, SteeringSystem, SteeringVelocity, System,
+    SystemConfig, TextQueue, Timer, Tonemap, Transform, Wander, WindowConfig, World, YSort,
+    YSortSystem,
 };
 use glam::Vec2;
 
@@ -102,6 +103,7 @@ struct Enemy {
 }
 
 struct Bullet {
+    previous: Vec2,
     velocity: Vec2,
     life: f32,
 }
@@ -429,7 +431,7 @@ struct PlayerSystem;
 
 impl System for PlayerSystem {
     fn run(&mut self, world: &mut World, dt: f32) {
-        let (axis, toggle_debug, quit) = world
+        let (mut axis, mut toggle_debug, quit) = world
             .resource::<InputState>()
             .map(|i| {
                 let mut a = Vec2::ZERO;
@@ -452,6 +454,16 @@ impl System for PlayerSystem {
                 )
             })
             .unwrap_or((Vec2::ZERO, false, false));
+
+        if let Some(pads) = world.resource::<GamepadState>() {
+            if let Some(slot) = pads.primary() {
+                axis += Vec2::new(
+                    pads.axis(slot, GamepadAxis::LeftStickX),
+                    pads.axis(slot, GamepadAxis::LeftStickY),
+                );
+                toggle_debug |= pads.just_pressed(slot, GamepadButton::South);
+            }
+        }
 
         if quit {
             if let Some(q) = world.resource_mut::<ShouldQuit>() {
@@ -560,6 +572,7 @@ fn fire_bullet(world: &mut World, from: Vec2, dir: Vec2) {
         world.add_component(
             e,
             Bullet {
+                previous: from,
                 velocity: dir * BULLET_SPEED,
                 life: BULLET_LIFE,
             },
@@ -620,23 +633,29 @@ impl System for RetargetSystem {
     }
 }
 
-/// Advances bullets and expires them back into the pool.
+/// Advances only the live in-arena segment; combat returns expired bullets after sweeping.
 struct BulletSystem;
 
 impl System for BulletSystem {
     fn run(&mut self, world: &mut World, dt: f32) {
-        let mut expired = Vec::new();
-        for (e, bullet, transform) in world.query2_mut::<Bullet, Transform>() {
+        for (_e, bullet, transform) in world.query2_mut::<Bullet, Transform>() {
+            bullet.previous = transform.position;
+            let travel = dt.min(bullet.life.max(0.0));
             bullet.life -= dt;
-            transform.position += bullet.velocity * dt;
-            let p = transform.position;
-            let out = p.x < 0.0 || p.y < 0.0 || p.x > ARENA.x || p.y > ARENA.y;
-            if bullet.life <= 0.0 || out {
-                expired.push(e);
+            let mut fraction = 1.0_f32;
+            let delta = bullet.velocity * travel;
+            for axis in 0..2 {
+                if delta[axis] > 0.0 {
+                    fraction = fraction.min((ARENA[axis] - transform.position[axis]) / delta[axis]);
+                }
+                if delta[axis] < 0.0 {
+                    fraction = fraction.min(-transform.position[axis] / delta[axis]);
+                }
             }
-        }
-        for e in expired {
-            release_bullet(world, e);
+            transform.position += delta * fraction.clamp(0.0, 1.0);
+            if fraction < 1.0 {
+                bullet.life = 0.0;
+            }
         }
     }
 
@@ -650,7 +669,11 @@ impl System for BulletSystem {
 /// The grid is the reason this is one system rather than two nested loops: at wave 5 there are
 /// ~40 enemies and up to 48 bullets, and the N² version is the shape that only starts hurting at
 /// the counts this game reaches.
-struct CombatSystem;
+#[derive(Default)]
+struct CombatSystem {
+    sweep: engine::SegmentScratch,
+    expired: Vec<Entity>,
+}
 
 impl System for CombatSystem {
     fn run(&mut self, world: &mut World, dt: f32) {
@@ -663,27 +686,32 @@ impl System for CombatSystem {
             .unwrap_or_default();
 
         // ── Bullets hit enemies ────────────────────────────────────────────────────────────────
-        let bullets: Vec<(Entity, Vec2)> = world
+        let bullets: Vec<(Entity, Vec2, Vec2)> = world
             .query::<Bullet>()
-            .filter_map(|(e, _)| world.get::<Transform>(e).map(|t| (e, t.position)))
+            .filter_map(|(e, b)| {
+                world
+                    .get::<Transform>(e)
+                    .map(|t| (e, b.previous, t.position))
+            })
             .collect();
 
-        let mut hits: Vec<(Entity, Entity, Vec2)> = Vec::new();
-        if let Some(grid) = world.resource::<SpatialGrid>() {
-            for (bullet, pos) in &bullets {
-                let near = grid.query_radius(*pos, 18.0, LAYER_ENEMY);
-                if let Some(&enemy) = near.first() {
-                    hits.push((*bullet, enemy, *pos));
-                }
-            }
-        }
-
         let mut killed: Vec<(Entity, Vec2)> = Vec::new();
-        for (bullet, enemy, at) in hits {
-            // A bullet that already hit something this frame is gone; skip the second claim.
-            if world.get::<Bullet>(bullet).is_none() {
+        for (bullet, from, pos) in bullets {
+            let hit = world.resource::<SpatialGrid>().and_then(|grid| {
+                grid.cast_segment_filtered(
+                    from,
+                    pos,
+                    18.0,
+                    LAYER_ENEMY,
+                    &mut self.sweep,
+                    |entity| world.get::<Enemy>(entity).is_some(),
+                )
+            });
+            let Some(hit) = hit else {
                 continue;
-            }
+            };
+            let enemy = hit.entity;
+            let at = from.lerp(pos, hit.t);
             release_bullet(world, bullet);
             let dead = match world.get_mut::<Enemy>(enemy) {
                 Some(e) => {
@@ -704,6 +732,15 @@ impl System for CombatSystem {
             }
         }
 
+        self.expired.clear();
+        self.expired.extend(
+            world
+                .query::<Bullet>()
+                .filter_map(|(e, b)| (b.life <= 0.0).then_some(e)),
+        );
+        for e in self.expired.drain(..) {
+            release_bullet(world, e);
+        }
         for (_enemy, pos) in &killed {
             spawn_kill_effects(world, *pos);
         }
@@ -1133,7 +1170,7 @@ fn build_app() -> App {
             .after(L_BULLETS),
     );
     app.add_system_labeled(
-        CombatSystem,
+        CombatSystem::default(),
         SystemConfig::new()
             .label(L_COMBAT)
             .after(CollisionGridSystem::LABEL),
@@ -1895,5 +1932,84 @@ fn self_test() -> i32 {
         );
     }
 
+    // 8. A glancing sweep hits only the nearest enemy and releases one pool slot.
+    if !swept_hit_check() {
+        eprintln!("FAIL: swept bullet nearest hit, parallel miss, or pool return");
+        return 8;
+    }
+    println!("ok: swept bullet hits nearest target, misses parallel path, returns pool slot");
+
     0
+}
+
+#[cfg(target_arch = "wasm32")]
+mod pad_check;
+
+/// Runs synthetic browser pad input through the shipped game loop.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn run_survivor_pad_check() {
+    pad_check::run();
+}
+
+fn swept_hit_check() -> bool {
+    for (height, expected_damage) in [(27.0, 1.0), (30.0, 0.0)] {
+        let mut app = build_app();
+        let center = Vec2::new(400.0, 300.0);
+        let near = spawn_enemy(&mut app.world, center, EnemyKind::Chaser, center, 0.0);
+        let far = spawn_enemy(
+            &mut app.world,
+            center + Vec2::new(15.0, 0.0),
+            EnemyKind::Chaser,
+            center,
+            0.0,
+        );
+        fire_bullet(&mut app.world, center + Vec2::new(-23.0, height), Vec2::X);
+        BulletSystem.run(&mut app.world, 0.1);
+        let mut grid = SpatialGrid::new(GRID_CELL);
+        grid.rebuild(&app.world);
+        app.world.insert_resource(grid);
+        CombatSystem::default().run(&mut app.world, 0.0);
+        if app.world.get::<Enemy>(near).map(|e| e.hp) != Some(ENEMY_HP - expected_damage)
+            || app.world.get::<Enemy>(far).map(|e| e.hp) != Some(ENEMY_HP)
+            || app.world.resource::<Pool>().unwrap().available_count() != expected_damage as usize
+        {
+            return false;
+        }
+    }
+    // Two bullets must resolve against the live target set, not both spend themselves
+    // on the nearest enemy after the first bullet has already killed it.
+    let mut app = build_app();
+    let center = Vec2::new(400.0, 300.0);
+    let near = spawn_enemy(&mut app.world, center, EnemyKind::Chaser, center, 0.0);
+    let far = spawn_enemy(
+        &mut app.world,
+        center + Vec2::new(15.0, 0.0),
+        EnemyKind::Chaser,
+        center,
+        0.0,
+    );
+    app.world.get_mut::<Enemy>(near).unwrap().hp = 1.0;
+    for _ in 0..2 {
+        fire_bullet(&mut app.world, center + Vec2::new(-23.0, 27.0), Vec2::X);
+    }
+    BulletSystem.run(&mut app.world, 0.1);
+    let mut grid = SpatialGrid::new(GRID_CELL);
+    grid.rebuild(&app.world);
+    app.world.insert_resource(grid);
+    CombatSystem::default().run(&mut app.world, 0.0);
+    if app.world.get::<Enemy>(near).is_some()
+        || app.world.get::<Enemy>(far).map(|e| e.hp) != Some(ENEMY_HP - 1.0)
+        || app.world.resource::<Pool>().unwrap().available_count() != 2
+    {
+        return false;
+    }
+    true
+}
+#[cfg(test)]
+mod swept_acceptance {
+    #[test]
+    fn real_game_swept_hit() {
+        assert!(super::swept_hit_check());
+    }
 }

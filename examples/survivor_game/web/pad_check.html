@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8"><title>Checking browser gamepads</title>
+<canvas id="game-canvas" width="1024" height="640" tabindex="0"></canvas>
+<script type="module">
+import init, {run_survivor_pad_check} from './pkg/survivor_game.js';
+let stage = 0;
+const canvas = document.getElementById('game-canvas');
+globalThis.setPadStage = s => {
+  stage = s;
+  if (s === 10) canvas.dispatchEvent(new KeyboardEvent('keydown', {code:'KeyD', key:'d', bubbles:true}));
+};
+const pad = (index, x=0, y=0, down=false, mapping='standard') => ({
+  index, id:'Synthetic standard gamepad', connected:true, mapping,
+  axes:[x,y,0,0], timestamp:performance.now(),
+  buttons:Array.from({length:17}, (_,i)=>({pressed:i===0&&down, touched:i===0&&down, value:i===0&&down?1:0}))
+});
+Object.defineProperty(navigator, 'getGamepads', {value: () => {
+  if (stage===7) throw new DOMException('denied for test','SecurityError');
+  const a = Array(8).fill(null);
+  if(stage===10) return a;
+  if(stage===8) {a[7]=pad(7,1,0,true,''); return a;}
+  if(stage!==6) a[7]=pad(7,stage===0?.05:stage===1?1:0,stage===9?-1:0,[2,3,5].includes(stage));
+  if(stage>=1&&stage<=6) a[3]=pad(3);
+  return a;
+}});
+try {await init(); run_survivor_pad_check(); canvas.focus();}
+catch(e) {document.title='PAD_CHECK: FAIL — '+String(e);}
+</script>

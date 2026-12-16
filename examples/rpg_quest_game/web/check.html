@@ -14,7 +14,7 @@
     const reload = next => location.replace(`./check.html?phase=${next}`);
     try {
       // Dynamic import stays inside the catch: a missing JS export must produce a verdict too.
-      const { default: init, web_save_key, web_check_save } = await import("./pkg/rpg_quest_game.js");
+      const { default: init, web_save_key, web_check_save, web_check_controls } = await import("./pkg/rpg_quest_game.js");
       await init();
       const key = web_save_key();
       const encryptedSave = () => {
@@ -49,7 +49,14 @@
         web_check_save("migrate"); // valid control after the rejection
         web_check_save("delete");
         require(localStorage.getItem(key) === null, "delete left the localStorage key behind");
-        document.title = "RPG_SAVE_CHECK: PASS — v1 reload + quest flags + Unicode; v0 migration; tamper rejected; delete verified";
+        web_check_controls("write");
+        reload("controls-restore");
+      } else if (phase === "controls-restore") {
+        web_check_controls("restore");
+        reload("controls-reset");
+      } else if (phase === "controls-reset") {
+        web_check_controls("reset");
+        document.title = "RPG_SAVE_CHECK: PASS — v1 reload + quest flags + Unicode; v0 migration; tamper rejected; delete verified; controls reload/reset verified";
         status.textContent = document.title;
       } else {
         throw new Error(`unknown page phase: ${phase}`);

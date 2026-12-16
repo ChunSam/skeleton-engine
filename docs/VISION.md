@@ -48,13 +48,14 @@ set of **small playable example games**, one per genre/feature area, living in `
 > playable games and ~85 feature demos were deleted on 2026-08-19 at the maintainer's request, to be
 > rebuilt from scratch. **All five are back** as of 2026-08-21: `platformer_game` (phase 1),
 > `rpg_quest_game` (phase 2), `survivor_game` (phase 3), `puzzle_grid_game` (phase 4) and
-> `netplay_game` + `netplay_server` (phase 5), 35 acceptance checks between them, plus browser
-> smokes under CI for Web Audio, WebSockets, asset/socket failure paths and RPG saves. Between
+> `netplay_game` + `netplay_server` (phase 5), 39 acceptance checks between them, plus browser
+> smokes under CI for Web Audio, WebSockets, asset/socket failure paths, RPG saves/controls, physics and gamepads. Between
 > v0.151.0 and the deletion the repo had a playable slice for every genre named above — platformer,
 > shooter, RPG (`rpg_quest`), puzzle (`sokoban`), top-down action (`survivor`, `maze_escape`) — plus
 > scene-flow and settings/menu demos. **Only the subsystems these five games name meet the
 > acceptance bar the principles below state**, and the ~85 demos covered subsystems they do not:
-> **gamepads and windowed play have no example driving them at all**, and the editor only sideways,
+> **survivor now drives browser gamepads with synthetic input checks; physical controllers and
+> windowed play still require manual evidence**, and the editor only sideways,
 > through one docked-transition render test. Saying so is more useful than quietly lowering the bar.
 > Past games are in git history and `docs/PROGRAM_HISTORY.md` records what each covered.
 >

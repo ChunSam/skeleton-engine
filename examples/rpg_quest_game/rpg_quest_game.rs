@@ -504,11 +504,11 @@ impl Scene for PauseScene {
         let settings = world.resource::<Settings>().cloned().unwrap_or_default();
 
         let root = world.spawn();
-        world.add_component(root, UiNode::new(240.0, 90.0, 480.0, 420.0).with_z(4.0));
+        world.add_component(root, UiNode::new(240.0, 50.0, 480.0, 520.0).with_z(4.0));
         world.add_component(
             root,
             Panel::new(LayoutDir::Vertical)
-                .with_gap(14.0)
+                .with_gap(6.0)
                 .with_padding(18.0),
         );
         // The panel draws its own background through `UiSystem`; a `Sprite` here would need a
@@ -572,7 +572,7 @@ impl Scene for PauseScene {
 
         widgets.push(labelled(world, "ui.quest_log", PauseWidget::Log));
         let log = world.spawn();
-        world.add_component(log, UiNode::new(0.0, 0.0, 440.0, 96.0).with_z(4.1));
+        world.add_component(log, UiNode::new(0.0, 0.0, 440.0, 60.0).with_z(4.1));
         world.add_component(
             log,
             ScrollView::new().with_items(vec![
@@ -596,6 +596,39 @@ impl Scene for PauseScene {
         // hierarchy. Attaching instead of filling this vec leaves every widget at its own UiNode
         // origin, which stacks the whole menu in the top-left corner and still renders, so it
         // looks like a styling problem rather than a wiring one.
+        for (kind, label) in [
+            (ControlWidget::Rebind, "Rebind interact"),
+            (ControlWidget::Reset, "Reset controls"),
+            (
+                ControlWidget::Status,
+                "Choose a key or gamepad button; Escape cancels",
+            ),
+        ] {
+            let e = world.spawn();
+            world.add_component(
+                e,
+                UiNode::new(
+                    0.0,
+                    0.0,
+                    440.0,
+                    if matches!(kind, ControlWidget::Status) {
+                        24.0
+                    } else {
+                        28.0
+                    },
+                )
+                .with_z(4.1),
+            );
+            world.add_component(e, kind);
+            if matches!(kind, ControlWidget::Status) {
+                let mut status = engine::Label::new(label);
+                status.font_size = 14.0;
+                world.add_component(e, status);
+            } else {
+                world.add_component(e, engine::Button::new(label));
+            }
+            widgets.push(e);
+        }
         if let Some(panel) = world.get_mut::<Panel>(root) {
             panel.children = widgets.clone();
         }
@@ -628,6 +661,9 @@ impl Scene for PauseScene {
     fn on_exit(&mut self, world: &mut World) {
         // The pause scene owns its widgets: `Pop` does not reset the world, so nothing else will
         // remove them and they would draw over the resumed scene forever.
+        if let Some(c) = world.resource_mut::<controls::Controls>() {
+            c.capture = None;
+        }
         if let Some(ui) = world.remove_resource::<PauseUi>() {
             for e in ui.widgets {
                 world.despawn(e);
@@ -637,9 +673,38 @@ impl Scene for PauseScene {
     }
 }
 
+/// Resolve dialogue localization while paused, but leave the pause menu's drawing queues alone.
+struct GameDialogueSystem;
+impl engine::System for GameDialogueSystem {
+    fn run(&mut self, world: &mut World, dt: f32) {
+        if world.resource::<PauseUi>().is_some() {
+            // Resolve only when the locale changed. Keep draw resources installed: removing
+            // and reinserting them would allocate new resource boxes on every paused frame.
+            if world
+                .query::<DialogueBox>()
+                .any(|(_, d)| d.needs_locale_resolve())
+            {
+                if let Some(locale) = world.resource::<LocaleResource>().cloned() {
+                    for (_, dialogue) in world.query_mut::<DialogueBox>() {
+                        dialogue.resolve(&locale);
+                    }
+                }
+            }
+        } else {
+            engine::System::run(&mut DialogueSystem, world, dt);
+        }
+    }
+    fn name(&self) -> &'static str {
+        "GameDialogueSystem"
+    }
+}
+
 /// Systems every playable scene needs. Kept in one place so a scene cannot forget one.
 fn register_common(systems: &mut SystemRegistrar) {
-    systems.add_labeled(DialogueSystem, SystemConfig::new().label("game::dialogue"));
+    systems.add_labeled(
+        GameDialogueSystem,
+        SystemConfig::new().label("game::dialogue"),
+    );
     systems.add_labeled(
         PlayerSystem,
         SystemConfig::new()
@@ -924,7 +989,18 @@ impl engine::System for PlayerSystem {
                 }
                 (
                     axis,
-                    input.just_pressed(KeyCode::KeyE) || input.just_pressed(KeyCode::Space),
+                    world.resource::<controls::Controls>().is_some_and(|c| {
+                        if let Some(pads) = world.resource::<engine::GamepadState>() {
+                            c.map.just_pressed_with_gamepad(
+                                &controls::Action::Interact,
+                                input,
+                                pads,
+                                pads.primary().unwrap_or(0),
+                            )
+                        } else {
+                            c.map.just_pressed(&controls::Action::Interact, input)
+                        }
+                    }),
                     input.just_pressed(KeyCode::Escape),
                     input.just_pressed(KeyCode::F5),
                     input.just_pressed(KeyCode::F9),
@@ -1135,10 +1211,55 @@ struct PauseSystem;
 
 impl engine::System for PauseSystem {
     fn run(&mut self, world: &mut World, _dt: f32) {
-        let close = world
-            .resource::<InputState>()
-            .map(|i| i.just_pressed(KeyCode::Escape))
-            .unwrap_or(false);
+        let was_capturing = world
+            .resource::<controls::Controls>()
+            .is_some_and(|c| c.capture.is_some());
+        let clicked = world.resource::<Events<UiEvent>>().and_then(|events| {
+            events.read().iter().find_map(|event| {
+                if let UiEvent::ButtonClicked(e) = event {
+                    world.get::<ControlWidget>(*e).copied()
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(mut controls) = world.remove_resource::<controls::Controls>() {
+            if was_capturing {
+                if let (Some(input), Some(pads)) = (
+                    world.resource::<InputState>(),
+                    world.resource::<engine::GamepadState>(),
+                ) {
+                    controls.poll(input, pads);
+                }
+            } else {
+                match clicked {
+                    Some(ControlWidget::Rebind) => {
+                        controls.capture = Some(engine::BindingCapture::new());
+                        controls.status = "Release controls, then press a key/button".into();
+                    }
+                    Some(ControlWidget::Reset) => {
+                        if let Err(e) = controls.reset() {
+                            controls.status = e;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let label_entity = world
+                .query::<ControlWidget>()
+                .find_map(|(e, kind)| matches!(kind, ControlWidget::Status).then_some(e));
+            if let Some(e) = label_entity {
+                if let Some(label) = world.get_mut::<engine::Label>(e) {
+                    label.text.clone_from(&controls.status);
+                }
+            }
+            world.insert_resource(controls);
+        }
+        let close = !was_capturing
+            && world
+                .resource::<InputState>()
+                .map(|i| i.just_pressed(KeyCode::Escape))
+                .unwrap_or(false);
 
         let mut changes: Vec<(PauseWidget, UiEvent)> = Vec::new();
         if let Some(events) = world.resource::<Events<UiEvent>>() {
@@ -1230,7 +1351,7 @@ impl engine::System for HudSystem {
             return;
         };
         tq.push(DrawText::new(
-            "Move: WASD   Talk/advance: E   Pause: Esc   Save: F5   Load: F9",
+            "Move: WASD   Talk: configured key/button   Settings: Esc   Save: F5   Load: F9",
             Vec2::new(16.0, 14.0),
             17.0,
             [220, 232, 248, 230],
@@ -1281,6 +1402,9 @@ fn build_app() -> App {
 
     app.world.insert_resource(locale_resource());
     app.world.insert_resource(Settings::default());
+    app.world
+        .insert_resource(controls::Controls::load(controls::path()));
+    app.register_persistent::<controls::Controls>();
     app.world.insert_resource(QuestState::default());
     let mut vars = DialogueVars::new();
     vars.set_bool(VAR_LANTERN, false);
@@ -1338,7 +1462,16 @@ fn main() {
 // should drop · 2 `Push`/`Pop` resets scene state · 3 the `cond_all` quest gate opens on a partial
 // condition · 4 a save does not round-trip, or a v0 save does not migrate · 5 a locale switch does
 // not retranslate · 6 a data-table edit is not picked up · 7 the docked iris is not a circle, or
-// the capture could not prove it was measuring the docked case at all.
+// the capture could not prove it was measuring the docked case at all · 8 persisted controls,
+// capture/cancel/conflicts/reset, or the rebound key driving actual dialogue.
+
+mod controls;
+#[derive(Clone, Copy)]
+enum ControlWidget {
+    Rebind,
+    Reset,
+    Status,
+}
 
 const DT: f32 = 1.0 / 60.0;
 
@@ -1389,6 +1522,56 @@ fn run_quest_dialogue(app: &mut App) {
 }
 
 fn self_test() -> i32 {
+    let controls_path =
+        std::env::temp_dir().join(format!("rpg-controls-selftest-{}.ron", std::process::id()));
+    for phase in ["write", "restore", "reset"] {
+        if let Err(error) = controls::check_reload(controls_path.clone(), phase) {
+            eprintln!("RPG controls check 8 failed: {error}");
+            return 8;
+        }
+    }
+
+    // Exercise persisted controls through the actual scene's PlayerSystem and dialogue.
+    {
+        let path =
+            std::env::temp_dir().join(format!("rpg-dialogue-controls-{}.ron", std::process::id()));
+        let mut controls = controls::Controls::load(path.clone());
+        if controls.set(engine::Binding::Key("KeyQ".into())).is_err() {
+            return 8;
+        }
+        let mut app = build_app();
+        app.world
+            .insert_resource(controls::Controls::load(path.clone()));
+        step(&mut app, 2);
+        place_player(&mut app, Vec2::new(560.0, 300.0));
+        let entity = app
+            .world
+            .resource::<Stage>()
+            .and_then(|s| s.dialogue)
+            .unwrap();
+        app.world.get_mut::<DialogueBox>(entity).unwrap().reset();
+        let initial = app
+            .world
+            .get::<DialogueBox>(entity)
+            .unwrap()
+            .visible_text()
+            .to_owned();
+        engine::InputScript::new([(0, engine::InputAction::KeyPress(KeyCode::KeyE))])
+            .apply(&mut app.world);
+        engine::System::run(&mut PlayerSystem, &mut app.world, 0.0);
+        if app.world.get::<DialogueBox>(entity).unwrap().visible_text() != initial {
+            return 8;
+        }
+        engine::InputScript::new([(0, engine::InputAction::KeyPress(KeyCode::KeyQ))])
+            .apply(&mut app.world);
+        engine::System::run(&mut PlayerSystem, &mut app.world, 0.0);
+        if app.world.get::<DialogueBox>(entity).unwrap().visible_text() == initial {
+            return 8;
+        }
+        let _ = save::delete(&path);
+        eprintln!("ok: persisted interact key drives PlayerSystem dialogue; old key is inert");
+    }
+
     // ── 1. The persistence registry keeps what it must and drops what it must ──────────────────
     //
     // Both halves, in this order. Survival alone passes on an engine that never resets the world —
@@ -1455,6 +1638,25 @@ fn self_test() -> i32 {
         }
 
         step(&mut app, 6); // the Escape at frame 2 pushes the pause scene
+                           // The rendered layout must keep every owned control inside the panel and viewport.
+        let ui = app.world.resource::<PauseUi>().unwrap();
+        let panel = app.world.get::<Panel>(ui.root).unwrap();
+        let bounds = app.world.get::<UiNode>(ui.root).unwrap();
+        let mut bottom = bounds.offset.y;
+        for &entity in &ui.widgets {
+            let node = app.world.get::<UiNode>(entity).unwrap();
+            if !panel.children.contains(&entity)
+                || node.offset.x < bounds.offset.x
+                || node.offset.y < bottom
+                || node.offset.x + node.size.x > bounds.offset.x + bounds.size.x
+                || node.offset.y + node.size.y > bounds.offset.y + bounds.size.y
+                || node.offset.y + node.size.y > WINDOW_H as f32
+            {
+                eprintln!("FAIL: pause widget is detached, overlapping, or outside its panel");
+                return 2;
+            }
+            bottom = node.offset.y + node.size.y;
+        }
         let paused_widgets = app.world.query::<PauseWidget>().count();
         let place_paused = app.world.resource::<Stage>().map(|s| s.place);
         step(&mut app, 8); // the Escape at frame 10 pops it
@@ -1901,4 +2103,59 @@ fn current_dialogue_line(app: &App) -> String {
         .and_then(|d| d.current_line())
         .unwrap_or_default()
         .to_string()
+}
+
+#[cfg(test)]
+mod controls_ui_tests {
+    use super::*;
+    #[test]
+    fn pause_hides_dialogue_drawing_and_pop_restores_it() {
+        let mut app = build_app();
+        app.set_input_script(engine::InputScript::new([
+            (2, engine::InputAction::KeyPress(KeyCode::Escape)),
+            (10, engine::InputAction::KeyPress(KeyCode::Escape)),
+        ]));
+        step(&mut app, 8);
+        assert!(app.world.resource::<PauseUi>().is_some());
+        app.world.insert_resource(TextQueue::default());
+        engine::System::run(&mut GameDialogueSystem, &mut app.world, DT);
+        assert!(app.world.resource::<TextQueue>().unwrap().is_empty());
+        step(&mut app, 8);
+        assert!(app.world.resource::<PauseUi>().is_none());
+        app.world.insert_resource(TextQueue::default());
+        engine::System::run(&mut GameDialogueSystem, &mut app.world, DT);
+        assert!(!app.world.resource::<TextQueue>().unwrap().is_empty());
+    }
+
+    #[test]
+    fn keyboard_activation_opens_capture_and_escape_cancels_without_closing_menu() {
+        let mut app = build_app();
+        app.set_scene(Box::new(PauseScene));
+        step(&mut app, 2);
+        let button = app
+            .world
+            .query::<ControlWidget>()
+            .find_map(|(e, k)| matches!(k, ControlWidget::Rebind).then_some(e))
+            .unwrap();
+        app.world.resource_mut::<engine::UiFocus>().unwrap().entity = Some(button);
+        app.set_input_script(engine::InputScript::new([
+            (0, engine::InputAction::KeyPress(KeyCode::Enter)),
+            (3, engine::InputAction::KeyPress(KeyCode::Escape)),
+        ]));
+        step(&mut app, 2);
+        assert!(app
+            .world
+            .resource::<controls::Controls>()
+            .unwrap()
+            .capture
+            .is_some());
+        step(&mut app, 3);
+        assert!(app
+            .world
+            .resource::<controls::Controls>()
+            .unwrap()
+            .capture
+            .is_none());
+        assert!(app.world.resource::<PauseUi>().is_some());
+    }
 }

@@ -9,7 +9,7 @@
 #   ./scripts/verify.sh
 #
 # Note on the wasm gate: this builds the lib + bins for wasm32, NOT --all-targets.
-# The native-only tests depend on rapier2d / tungstenite / GpuParticleEmitter, or on
+# The native-only tests depend on tungstenite / GpuParticleEmitter, or on
 # native-only engine APIs (hot-reload, headless screenshots), and do not compile to wasm,
 # so --all-targets would report false failures. --lib would also work.
 

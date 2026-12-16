@@ -6,6 +6,117 @@ use winit::keyboard::KeyCode;
 use crate::input::gamepad::{GamepadAxis, GamepadButton, GamepadState};
 use crate::input::state::InputState;
 
+/// Portable binding stored using stable names rather than platform enum discriminants.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Binding {
+    Key(String),
+    Button(String),
+    Axis {
+        name: String,
+        positive: bool,
+        threshold: f32,
+    },
+}
+
+/// A partial profile: only listed actions replace their defaults. Use stable action IDs.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BindingProfile<A> {
+    pub actions: Vec<(A, Vec<Binding>)>,
+}
+
+/// Invalid or ambiguous profile. Applying a rejected profile never changes the map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingError(pub String);
+
+impl std::fmt::Display for BindingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for BindingError {}
+
+const BUTTONS: &[GamepadButton] = &[
+    GamepadButton::South,
+    GamepadButton::East,
+    GamepadButton::North,
+    GamepadButton::West,
+    GamepadButton::LeftBumper,
+    GamepadButton::RightBumper,
+    GamepadButton::LeftTrigger,
+    GamepadButton::RightTrigger,
+    GamepadButton::Select,
+    GamepadButton::Start,
+    GamepadButton::LeftThumb,
+    GamepadButton::RightThumb,
+    GamepadButton::DPadUp,
+    GamepadButton::DPadDown,
+    GamepadButton::DPadLeft,
+    GamepadButton::DPadRight,
+];
+const AXES: &[GamepadAxis] = &[
+    GamepadAxis::LeftStickX,
+    GamepadAxis::LeftStickY,
+    GamepadAxis::RightStickX,
+    GamepadAxis::RightStickY,
+    GamepadAxis::LeftTrigger,
+    GamepadAxis::RightTrigger,
+    GamepadAxis::DPadX,
+    GamepadAxis::DPadY,
+];
+
+/// Captures one fresh key/button after all opener inputs have been released.
+/// Escape is reserved for cancellation by the caller. Simultaneous edges are ignored.
+pub struct BindingCapture {
+    armed: bool,
+    keys: Vec<(&'static str, KeyCode)>,
+}
+impl Default for BindingCapture {
+    fn default() -> Self {
+        Self {
+            armed: false,
+            keys: crate::input_script::key_names()
+                .into_iter()
+                .filter_map(|name| crate::input_script::key_from_name(name).map(|key| (name, key)))
+                .collect(),
+        }
+    }
+}
+impl BindingCapture {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn poll(&mut self, input: &InputState, pads: &GamepadState) -> Option<Binding> {
+        let keys = || self.keys.iter().copied();
+        if !self.armed {
+            self.armed = !keys().any(|(_, k)| input.is_pressed(k))
+                && !(0..4).any(|slot| BUTTONS.iter().any(|&b| pads.is_pressed(slot, b)));
+            return None;
+        }
+        let mut found = None;
+        let mut count = 0;
+        for (name, key) in keys() {
+            if key != KeyCode::Escape && input.just_pressed(key) {
+                count += 1;
+                found = Some(Binding::Key(name.to_owned()));
+            }
+        }
+        for slot in 0..4 {
+            for &button in BUTTONS {
+                if pads.just_pressed(slot, button) {
+                    count += 1;
+                    found = Some(Binding::Button(format!("{button:?}")));
+                }
+            }
+        }
+        if count == 1 {
+            self.armed = false;
+            found
+        } else {
+            None
+        }
+    }
+}
+
 /// Direction/threshold used when mapping a gamepad axis to a digital action.
 ///
 /// `Positive` fires when the axis value exceeds `threshold` (default 0.5).
@@ -109,6 +220,95 @@ impl<A: Eq + Hash + Clone> InputMap<A> {
         Self {
             bindings: HashMap::new(),
         }
+    }
+
+    /// Snapshot all bindings. Unsupported key names are reported rather than silently lost.
+    pub fn profile(&self) -> Result<BindingProfile<A>, BindingError> {
+        let names = crate::input_script::key_names();
+        let mut actions = Vec::new();
+        for (action, bindings) in &self.bindings {
+            let mut list = Vec::new();
+            for &key in &bindings.keys {
+                let name = names
+                    .iter()
+                    .find(|n| crate::input_script::key_from_name(n) == Some(key))
+                    .ok_or_else(|| BindingError(format!("unsupported key: {key:?}")))?;
+                list.push(Binding::Key((*name).to_owned()));
+            }
+            list.extend(
+                bindings
+                    .gamepad_buttons
+                    .iter()
+                    .map(|b| Binding::Button(format!("{b:?}"))),
+            );
+            if bindings
+                .gamepad_axes
+                .iter()
+                .any(|a| !a.threshold.is_finite() || a.threshold <= 0.0 || a.threshold > 1.0)
+            {
+                return Err(BindingError("axis threshold must be in (0, 1]".into()));
+            }
+            list.extend(bindings.gamepad_axes.iter().map(|a| Binding::Axis {
+                name: format!("{:?}", a.axis),
+                positive: a.positive,
+                threshold: a.threshold,
+            }));
+            actions.push((action.clone(), list));
+        }
+        Ok(BindingProfile { actions })
+    }
+
+    /// Atomically apply overrides to known actions, retaining defaults for omitted actions.
+    pub fn apply_profile(&mut self, profile: &BindingProfile<A>) -> Result<(), BindingError> {
+        let mut replacements = HashMap::new();
+        for (action, list) in &profile.actions {
+            if !self.bindings.contains_key(action) || replacements.contains_key(action) {
+                return Err(BindingError("unknown or duplicate action".into()));
+            }
+            let mut b = ActionBindings::new();
+            for binding in list {
+                match binding {
+                    Binding::Key(name) => b.keys.push(
+                        crate::input_script::key_from_name(name)
+                            .ok_or_else(|| BindingError(format!("unknown key: {name}")))?,
+                    ),
+                    Binding::Button(name) => b.gamepad_buttons.push(
+                        *BUTTONS
+                            .iter()
+                            .find(|v| format!("{v:?}") == *name)
+                            .ok_or_else(|| BindingError(format!("unknown button: {name}")))?,
+                    ),
+                    Binding::Axis {
+                        name,
+                        positive,
+                        threshold,
+                    } => {
+                        if !threshold.is_finite() || *threshold <= 0.0 || *threshold > 1.0 {
+                            return Err(BindingError("axis threshold must be in (0, 1]".into()));
+                        }
+                        let axis = *AXES
+                            .iter()
+                            .find(|v| format!("{v:?}") == *name)
+                            .ok_or_else(|| BindingError(format!("unknown axis: {name}")))?;
+                        b.gamepad_axes.push(AxisBinding {
+                            axis,
+                            positive: *positive,
+                            threshold: *threshold,
+                        });
+                    }
+                }
+            }
+            replacements.insert(action.clone(), b);
+        }
+        self.bindings.extend(replacements);
+        Ok(())
+    }
+
+    /// Replace keyboard bindings only, preserving button and axis bindings.
+    pub fn replace_key(&mut self, action: A, key: KeyCode) {
+        let b = self.bindings_for(action);
+        b.keys.clear();
+        b.keys.push(key);
     }
 
     /// Returns (or inserts) the [`ActionBindings`] entry for `action`.
@@ -314,6 +514,88 @@ mod tests {
     enum Act {
         Jump,
         Left,
+    }
+
+    #[test]
+    fn profile_is_atomic_and_preserves_omitted_defaults() {
+        let mut map = InputMap::new();
+        map.bind(Act::Jump, KeyCode::Space);
+        map.bind(Act::Left, KeyCode::KeyA);
+        let invalid = BindingProfile {
+            actions: vec![
+                (Act::Jump, vec![Binding::Key("KeyQ".into())]),
+                (Act::Left, vec![Binding::Key("NoSuchKey".into())]),
+            ],
+        };
+        assert!(map.apply_profile(&invalid).is_err());
+        assert_eq!(map.key_for(&Act::Jump), Some(KeyCode::Space));
+        map.apply_profile(&BindingProfile {
+            actions: vec![(Act::Jump, vec![Binding::Key("KeyQ".into())])],
+        })
+        .unwrap();
+        assert_eq!(map.key_for(&Act::Left), Some(KeyCode::KeyA));
+        let roundtrip = map.profile().unwrap();
+        map.apply_profile(&roundtrip).unwrap();
+        assert_eq!(map.key_for(&Act::Jump), Some(KeyCode::KeyQ));
+    }
+
+    #[test]
+    fn key_replacement_retains_axes_and_invalid_axis_cannot_export() {
+        let mut map = InputMap::new();
+        map.bind(Act::Jump, KeyCode::Space);
+        map.bind_gamepad_axis(
+            Act::Jump,
+            AxisBinding::positive(GamepadAxis::LeftStickX, 0.5),
+        );
+        map.replace_key(Act::Jump, KeyCode::KeyQ);
+        let mut pads = GamepadState::default();
+        pads.test_axis(0, GamepadAxis::LeftStickX, 0.8);
+        assert!(map.is_pressed_with_gamepad(&Act::Jump, &InputState::default(), &pads, 0));
+        map.bind_gamepad_axis(
+            Act::Left,
+            AxisBinding::positive(GamepadAxis::LeftStickX, f32::NAN),
+        );
+        assert!(map.profile().is_err());
+    }
+
+    #[test]
+    fn capture_ignores_opener_and_ambiguous_edges() {
+        let mut capture = BindingCapture::new();
+        let pads = GamepadState::default();
+        let mut input = pressed_input(KeyCode::Enter);
+        assert!(capture.poll(&input, &pads).is_none());
+        input.release(KeyCode::Enter);
+        input.flush();
+        assert!(capture.poll(&input, &pads).is_none());
+        input.press(KeyCode::KeyQ);
+        input.press(KeyCode::KeyR);
+        assert!(capture.poll(&input, &pads).is_none());
+        input.release(KeyCode::KeyQ);
+        input.release(KeyCode::KeyR);
+        input.flush();
+        input.press(KeyCode::KeyQ);
+        assert_eq!(
+            capture.poll(&input, &pads),
+            Some(Binding::Key("KeyQ".into()))
+        );
+    }
+
+    #[test]
+    fn capture_accepts_fresh_pad_button_and_profile_reloads_it() {
+        let mut capture = BindingCapture::new();
+        let mut pads = GamepadState::default();
+        let input = InputState::default();
+        assert!(capture.poll(&input, &pads).is_none());
+        pads.test_press(2, GamepadButton::West);
+        let binding = capture.poll(&input, &pads).unwrap();
+        assert_eq!(binding, Binding::Button("West".into()));
+        let mut map = InputMap::new();
+        map.bind(Act::Jump, KeyCode::Space);
+        map.apply_profile(&BindingProfile {
+            actions: vec![(Act::Jump, vec![binding])],
+        })
+        .unwrap();
+        assert!(map.just_pressed_with_gamepad(&Act::Jump, &input, &pads, 2));
     }
 
     // ── helpers ────────────────────────────────────────────────────────────────

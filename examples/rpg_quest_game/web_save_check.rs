@@ -131,3 +131,9 @@ fn check(phase: &str) -> Result<(), String> {
 pub fn web_check_save(phase: &str) -> Result<(), JsValue> {
     check(phase).map_err(|e| JsValue::from_str(&format!("{phase}: {e}")))
 }
+
+/// Uses the same controls resolver and separate versioned slot as the pause menu.
+#[wasm_bindgen]
+pub fn web_check_controls(phase: &str) -> Result<(), JsValue> {
+    controls::check_reload(controls::path(), phase).map_err(|e| JsValue::from_str(&e))
+}

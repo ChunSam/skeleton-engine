@@ -45,7 +45,7 @@ const JITTER: f32 = 0.01;
 
 /// Radial dead zone over one stick: inside the zone both axes read 0, outside it the magnitude is
 /// rescaled so it still runs from 0 to 1. The formula of `gilrs`' `deadzone` filter, which is
-/// switched off (see `new_gilrs`) so that both backends go through this one.
+/// switched off (see `new_gilrs`) so that all backends go through this one.
 fn radial_deadzone(x: f32, y: f32, threshold: f32) -> (f32, f32) {
     let magnitude = (x * x + y * y).sqrt().min(1.0);
     if magnitude <= threshold {
@@ -180,10 +180,9 @@ impl Slot {
     /// first one recorded, before the frame ever read it.
     ///
     /// Deliberately **not** `#[cfg(target_os = "macos")]` even though the GameController backend
-    /// is its only caller: a macOS-gated test never runs in CI (the macOS job only builds), and
+    /// and Web Gamepad backends call it: a macOS-gated test never runs in CI (the macOS job only builds), and
     /// this is exactly the "share the policy, not the implementation" rule the repo applies to
     /// cfg-split backends. Keeping it un-gated is what lets the regression test run everywhere.
-    #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn apply_snapshot(&mut self, buttons: &[(GamepadButton, bool)], axes: &[(GamepadAxis, f32)]) {
         let held = || buttons.iter().filter(|(_, down)| *down).map(|&(b, _)| b);
@@ -211,15 +210,12 @@ impl Slot {
 /// Supports up to 4 gamepads (slots 0–3).
 /// Automatically inserted by `App::new()`; no manual registration required.
 ///
-/// # Native only — on wasm this resource never reports input
+/// # Browser support
 ///
-/// The backend is `gilrs`, which is compiled out under `target_arch = "wasm32"`; there is no
-/// Web Gamepad API replacement. The resource is still inserted and every method still answers,
-/// so a web build **compiles and runs** — `is_connected` / `any_connected` / `is_pressed` /
-/// `just_pressed` / `just_released` just stay `false`, `primary` stays `None`, and `axis` stays
-/// `0.0`, forever. Nothing logs a warning.
-///
-/// Give any wasm-targeted game a keyboard or touch path; do not gate play on a pad.
+/// On wasm, polls standard-mapped Web Gamepad API snapshots. Access denial, disconnection
+/// and unsupported mappings clear input. Browser activation/security policy can hide devices;
+/// always keep a keyboard or touch path. Native macOS uses GameController; other native
+/// platforms use gilrs. All backends share stable slots and one dead-zone policy.
 ///
 /// # Example
 /// ```ignore
@@ -297,7 +293,6 @@ impl GamepadState {
 
     /// The slot of device `id`, giving it the lowest free one on first sight. `None` when all
     /// four are taken. A device keeps its slot until it is disconnected, whatever the others do.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn connect_pad(&mut self, id: usize) -> Option<usize> {
         if let Some(idx) = self.slot_of(id) {
             return Some(idx);
@@ -318,7 +313,6 @@ impl GamepadState {
     }
 
     /// Frees the slot of every device `present` no longer reports.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn retain_pads(&mut self, present: impl Fn(usize) -> bool) {
         for (slot, id) in self.slots.iter_mut().zip(&mut self.ids) {
             if id.is_some_and(|id| !present(id)) {
@@ -366,7 +360,6 @@ impl GamepadState {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn slot_of(&self, id: usize) -> Option<usize> {
         self.ids.iter().position(|&held| held == Some(id))
     }
@@ -422,7 +415,6 @@ impl GamepadState {
     /// slots also makes `is_connected` tell the truth — the pads are no longer being read. Every
     /// slot is the backend's here: gilrs is never initialised on macOS, whose GameController
     /// backend fills the slots instead, so the gilrs panic path cannot clear one of its pads.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn disconnect_all(&mut self) {
         self.slots = Default::default();
         self.ids = Default::default();
@@ -434,7 +426,6 @@ impl GamepadState {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn slot_mut(&mut self, id: usize) -> Option<&mut Slot> {
         let idx = self.slot_of(id)?;
         self.slots[idx].as_mut()
@@ -445,7 +436,6 @@ impl GamepadState {
     /// set + axis values each frame, so `just_pressed`/`just_released` are derived by diffing the
     /// new held set against the previous one (`pressed` persists across [`flush`], which only clears
     /// the `just_*` edges). Connects the device on first sight.
-    #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn apply_pad_snapshot(
         &mut self,

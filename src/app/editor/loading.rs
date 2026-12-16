@@ -1,5 +1,4 @@
 use crate::app::App;
-#[cfg(not(target_arch = "wasm32"))]
 use crate::ecs::Entity;
 
 impl App {
@@ -13,8 +12,7 @@ impl App {
     /// `tile_collider.rs`'s own test asserts. Do not gate "colliders are up to date" on it. The
     /// doc said `false` for that case until 2026-09-03 and the code never did.
     ///
-    /// Native-only: the `physics` module (rapier2d) is excluded from wasm builds.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Available on native and wasm, like the physics module.
     pub fn sync_tilemap_colliders(&mut self, entity: Entity) -> bool {
         crate::physics::sync_tilemap_entity_colliders(&mut self.world, entity)
     }

@@ -1,0 +1,5 @@
+<!doctype html><title>Loading physics check</title><canvas id="game-canvas" width="960" height="640"></canvas><script type="module">
+import init, {run_platformer_physics_check} from './pkg/platformer_game.js';
+try { await init(); run_platformer_physics_check(); }
+catch(e) { document.title = `PLATFORMER_PHYSICS_CHECK: FAIL — ${e}`; }
+</script>
