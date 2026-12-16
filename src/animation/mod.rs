@@ -55,4 +55,5 @@ pub use state_machine::{
 pub use system::AnimationSystem;
 
 pub mod clip_set;
+pub use clip_set::AsepriteError;
 pub use clip_set::{AnimationClipRegistry, AnimationClipSet, ClipSetError};

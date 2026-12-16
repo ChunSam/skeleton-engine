@@ -23,9 +23,9 @@
 //! whole design — the board is small, the rules are two verbs, and the interesting part is that
 //! **undo has to restore the render, not just the data**.
 //!
-//! # Three generators, one board
+//! # Three generators and one authored board
 //!
-//! `Tab` cycles BSP rooms → cellular cave → perfect maze, reseeding as it goes. They are here
+//! `Tab` cycles BSP rooms → cellular cave → perfect maze → authored Tiled board. The generators are here
 //! together because each guarantees connectivity by a *different mechanism* (corridor carving,
 //! keep-largest-region, spanning-tree carve), so "the board is connected" is one property with
 //! three independent proofs — which is exactly what check 3 exploits.
@@ -76,6 +76,7 @@ enum Gen {
     Rooms,
     Cave,
     Maze,
+    Authored,
 }
 
 impl Gen {
@@ -83,7 +84,8 @@ impl Gen {
         match self {
             Gen::Rooms => Gen::Cave,
             Gen::Cave => Gen::Maze,
-            Gen::Maze => Gen::Rooms,
+            Gen::Maze => Gen::Authored,
+            Gen::Authored => Gen::Rooms,
         }
     }
 
@@ -92,6 +94,7 @@ impl Gen {
             Gen::Rooms => "BSP rooms",
             Gen::Cave => "cellular cave",
             Gen::Maze => "perfect maze",
+            Gen::Authored => "authored Tiled board",
         }
     }
 
@@ -99,6 +102,7 @@ impl Gen {
     /// between BSP leaves, keep-largest-region after smoothing, and a spanning-tree carve.
     fn build(self, seed: u64) -> DungeonMap {
         match self {
+            Gen::Authored => unreachable!("authored boards bypass generation"),
             Gen::Rooms => {
                 engine::generate_bsp_dungeon(BOARD_W, BOARD_H, seed, &DungeonParams::default())
             }
@@ -200,6 +204,9 @@ struct Progress {
     seed: u64,
 }
 
+/// Game-owned save destination; tests use an isolated file without changing process globals.
+struct PuzzleSavePath(std::path::PathBuf);
+
 fn save_file() -> std::path::PathBuf {
     engine::save::save_path(SAVE_APP, SAVE_FILE)
 }
@@ -254,8 +261,23 @@ fn cell_to_world(cell: IVec2) -> Vec2 {
 
 /// Regenerates the level: new map, new board, cleared history.
 fn new_level(world: &mut World, generator: Gen, seed: u64) {
-    let map = generator.build(seed);
-    let board = Board::from_map(&map);
+    let board = if generator == Gen::Authored {
+        let layer = engine::TiledLayer::from_json(include_bytes!("assets/authored.json"), "board")
+            .expect("embedded authored board");
+        assert_eq!(layer.rows().len(), BOARD_H as usize);
+        assert!(layer
+            .rows()
+            .iter()
+            .all(|r| r.len() == BOARD_W as usize && r.iter().all(|v| *v == WALL || *v == FLOOR)));
+        Board {
+            tiles: layer.rows().iter().flatten().copied().collect(),
+            player: (1, 1),
+            exit: (6, 2),
+            edits_left: BUDGET,
+        }
+    } else {
+        Board::from_map(&generator.build(seed))
+    };
     let Some((map_entity, player_e, exit_e)) = world
         .resource::<Puzzle>()
         .map(|p| (p.map_entity, p.player_entity, p.exit_entity))
@@ -513,7 +535,10 @@ impl System for RulesSystem {
         }
         let progress = world.resource::<Puzzle>().map(|p| p.progress.clone());
         if let Some(progress) = progress {
-            let _ = engine::save::save(&save_file(), &progress);
+            let path = world
+                .resource::<PuzzleSavePath>()
+                .expect("puzzle save path");
+            let _ = engine::save::save(&path.0, &progress);
         }
 
         // A coroutine so the "next level" beat is a sequence in time rather than a flag somebody
@@ -619,7 +644,12 @@ fn seed_from_env() -> u64 {
 }
 
 fn build_app() -> App {
+    build_app_with_save(save_file())
+}
+
+fn build_app_with_save(path: std::path::PathBuf) -> App {
     let mut app = App::new();
+    app.world.insert_resource(PuzzleSavePath(path));
     app.world.insert_resource(WindowConfig {
         title: "skeleton-engine — puzzle_grid_game".to_string(),
         width: WINDOW_W,
@@ -665,7 +695,13 @@ fn build_app() -> App {
     let cursor_entity = marker(&mut app, (1.0, 0.931, 0.626), 0.4);
 
     let seed = seed_from_env();
-    let progress = engine::save::load_or_default::<Progress>(&save_file()).unwrap_or_default();
+    let progress = engine::save::load_or_default::<Progress>(
+        &app.world
+            .resource::<PuzzleSavePath>()
+            .expect("puzzle save path")
+            .0,
+    )
+    .unwrap_or_default();
     app.world.insert_resource(Puzzle {
         map_entity,
         cursor_entity,
@@ -880,7 +916,96 @@ fn edit_at(app: &mut App, cell: IVec2) {
     apply_edit(&mut app.world);
 }
 
+fn authored_acceptance() {
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cleanup = Cleanup(std::env::temp_dir().join(format!(
+        "skeleton-authored-{}-{stamp}-{serial}.sav",
+        std::process::id()
+    )));
+    let mut app = build_app_with_save(cleanup.0.clone());
+    app.set_input_script(engine::InputScript::new([
+        (0, engine::InputAction::KeyPress(KeyCode::Tab)),
+        (2, engine::InputAction::KeyPress(KeyCode::Tab)),
+        (4, engine::InputAction::KeyPress(KeyCode::Tab)),
+    ]));
+    step(&mut app, 6);
+    assert_eq!(puzzle(&app).generator, Gen::Authored);
+    let before = puzzle(&app).board.clone();
+    let route = engine::find_path(
+        &before.path_grid(),
+        IVec2::new(1, 1),
+        IVec2::new(BOARD_W - 2, BOARD_H - 2),
+    )
+    .expect("authored route");
+    assert_eq!(route.first(), Some(&IVec2::new(1, 2)));
+    assert_eq!(route.last(), Some(&IVec2::new(BOARD_W - 2, BOARD_H - 2)));
+    assert!(route.iter().all(|p| p.x == 1 || p.y == BOARD_H - 2));
+    assert!(route
+        .windows(2)
+        .all(|p| (p[1] - p[0]).abs().element_sum() == 1));
+    for (x, y) in [
+        (0, 0),
+        (BOARD_W - 1, 0),
+        (0, BOARD_H - 1),
+        (BOARD_W - 1, BOARD_H - 1),
+    ] {
+        assert_eq!(before.tiles[(y * BOARD_W + x) as usize], WALL);
+    }
+
+    assert_eq!(before.tiles[(2 * BOARD_W + 6) as usize], FLOOR);
+    assert_eq!(before.tiles[(6 * BOARD_W + 2) as usize], WALL);
+    edit_at(&mut app, IVec2::new(2, 6));
+    assert_ne!(puzzle(&app).board, before);
+    step_history(&mut app.world, true);
+    assert_eq!(puzzle(&app).board, before);
+    assert!(
+        !before.exit_visible(),
+        "authored exit must initially be blocked"
+    );
+    let solved = puzzle(&app).progress.solved;
+    // This puzzle edits line of sight; it deliberately has no player movement controls.
+    // Send real Space edges through the normal InputSystem at each corridor cell.
+    for x in 2..=6 {
+        app.world.resource_mut::<Puzzle>().unwrap().cursor = IVec2::new(x, 1);
+        app.set_input_script(engine::InputScript::new([(
+            0,
+            engine::InputAction::KeyPress(KeyCode::Space),
+        )]));
+        step(&mut app, 2);
+    }
+    assert!(puzzle(&app).board.exit_visible());
+    assert_eq!(puzzle(&app).progress.solved, solved + 1);
+    assert!(puzzle(&app).flash.is_some());
+    let stored = engine::save::load::<Progress>(&cleanup.0).expect("isolated solve saved");
+    assert_eq!(stored.solved, solved + 1);
+    step(&mut app, 20);
+    assert_eq!(puzzle(&app).progress.solved, solved + 1, "solve fires once");
+}
+
+#[cfg(test)]
+mod authored_tests {
+    #[test]
+    fn authored_board_uses_game_cycle_edit_and_undo() {
+        super::authored_acceptance();
+    }
+}
+
 fn self_test() -> i32 {
+    if std::panic::catch_unwind(authored_acceptance).is_err() {
+        return 8;
+    }
+    println!("ok: authored Tiled board cycle, asymmetric rows, edit and undo");
     // ── 1. Undo restores the exact prior board ─────────────────────────────────────────────────
     //
     // The comparison is the whole `Board`, not a win flag: a flag can be false again for a dozen

@@ -167,7 +167,7 @@ UI는 체력바, 메뉴 버튼, 인벤토리, 설정 화면처럼 게임 위에 
 | Cursor | 마우스 포인터 위치 | `InputState::cursor` |
 | Scroll | 마우스 휠 입력 | `InputState::scroll` |
 | Text Input | 키보드가 만든 문자 입력 | `InputState::text_chars` |
-| Input Map | 액션 이름과 키를 연결하는 리바인딩 테이블 | `InputMap` |
+| Input Map | 액션 이름과 키·버튼·축을 연결하고 변경 설정을 저장하는 테이블 | `InputMap`, `BindingProfile`, `BindingCapture` |
 | Gamepad | 게임패드 입력 | `GamepadState`, `GamepadButton`, `GamepadAxis` |
 | Touch | 터치 입력 | `TouchState` |
 | Swipe | 손가락을 쓸어 넘기는 제스처 | `TouchState` |
@@ -194,7 +194,7 @@ UI는 체력바, 메뉴 버튼, 인벤토리, 설정 화면처럼 게임 위에 
 | Raycast | 보이지 않는 선을 쏴서 처음 맞는 물체를 찾는 기능 | `cast_ray`, `RaycastHit` |
 | Character Controller | 캐릭터 이동, 경사, 계단, 접지 처리를 돕는 물리 컨트롤러 | `CharacterController` |
 | Joint | 두 바디를 연결하는 물리 제약 | `add_distance_joint`, `add_revolute_joint`, `add_prismatic_joint` |
-| Spatial Grid | 많은 충돌 후보를 빠르게 좁히는 격자 구조 | `SpatialGrid` |
+| Spatial Grid | 많은 충돌 후보를 좁히며 선분·원 이동의 첫 충돌도 찾는 격자 구조 | `SpatialGrid`, `SegmentHit`, `SegmentScratch` |
 
 센서는 "문 앞에 들어오면 문 열기", "아이템 근처에 가면 줍기", "함정 영역에 들어가면 데미지" 같은 로직에 쓴다. 실제로 밀어내는 충돌은 하지 않고 이벤트만 만든다.
 
@@ -474,7 +474,7 @@ CPU 파티클은 구조가 단순하고 디버깅이 쉽다. GPU 파티클은 �
 | Package Include | 배포 패키지에 포함할 파일 목록 | `Cargo.toml`의 `include` |
 | Release Profile | 릴리즈 빌드 최적화 설정 | `profile.release`, `profile.release-wasm` |
 
-일부 기능은 네이티브 전용이다. 예를 들어 `AudioManager`, `PhysicsWorld`, `GpuParticleEmitter`는 현재 WASM이 아닌 빌드에서 공개된다. 브라우저에서는 OS API나 스레드, 일부 GPU 기능 제약이 있기 때문이다.
+일부 기능은 네이티브 전용이다. 예를 들어 `AudioManager`, `GpuParticleEmitter`는 현재 WASM이 아닌 빌드에서 공개된다. 브라우저에서는 OS API나 스레드, 일부 GPU 기능 제약이 있기 때문이다.
 
 ## 자주 헷갈리는 용어
 

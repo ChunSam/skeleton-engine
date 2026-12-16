@@ -1,14 +1,17 @@
 //! Tilemap subsystem.
 //!
-//! Four sub-modules:
+//! Sub-modules:
 //! - [`mod@animation`] — per-tile-value frame animation: [`TileAnimation`],
 //!   [`TileAnimationSet`], [`AnimatedTileCell`], [`AnimatedTileSystem`].
 //! - [`mod@autotile`] — autotile bitmask logic: [`Neighborhood`], [`TilemapAutotile`] +
 //!   [`AutotileMode`] (single or per-terrain), [`TerrainRule`], [`compute_tile_mask`],
 //!   [`compute_tile_mask_typed`].
 //! - [`mod@system`] — reactive render system: [`TilemapSystem`].
+//! - [`TiledLayer`] — bounded finite orthogonal Tiled JSON import.
 //! - This file (`mod.rs`) — data model: [`TilemapAtlas`], [`Tilemap`].
 
+mod tiled;
+pub use tiled::{TiledLayer, TiledMapError};
 pub mod animation;
 pub mod autotile;
 pub mod system;

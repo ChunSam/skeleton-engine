@@ -4,6 +4,29 @@ All notable changes to `skeleton-engine` are documented here.
 
 The package follows semantic versioning. It is currently **pre-1.0 (0.x)**: MINOR covers any release (including breaking changes), PATCH is a bugfix/point release; 1.0.0 will mark a deliberate compatibility commitment.
 
+## 0.173.0
+
+### 2D platform support, controls and authored content
+
+- Physics is available on wasm with the existing Rapier version. Platformer has a browser
+  entry point and a shipped-loop jump/land/switch/passage smoke.
+- Standard browser gamepads feed shared stable slots and dead-zone handling. Survivor exposes
+  movement and a South-button overlay toggle; synthetic browser checks cover hold/repress,
+  sparse slots, disconnect, permission denial and keyboard fallback. Physical pads remain unverified.
+- Portable binding profiles validate atomically; capture waits for opener release. The RPG pause
+  menu persists interact overrides in a separate versioned slot and supports reset. Native gameplay
+  and browser reload tests cover restore; unreadable settings are preserved and reported.
+- Bounded Tiled JSON and Aseprite array JSON importers feed the puzzle's authored board and
+  platformer named clips. Only the documented finite-map/untrimmed-forward-clip subsets are
+  accepted. Game fixtures are hand-authored; an attributed real Aseprite export checks compatibility.
+  Actual editor roundtrips remain unverified.
+- Spatial-grid circle sweeps find the nearest live enemy along a bullet's travel, including
+  glancing contacts missed by endpoint sampling. Reusable scratch avoids warm query allocations.
+  Review added dead-target filtering and stable long-segment circle math.
+
+A general fixed scheduler was not added: the existing netplay accumulator passed equivalent
+frame-partition probes. Haptics remain deferred without a supported Windows/Linux device.
+
 ## 0.172.0
 
 ### Gamepads: stable slots, one dead-zone policy, pads present at startup

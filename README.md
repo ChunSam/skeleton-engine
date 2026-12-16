@@ -179,6 +179,26 @@ rustup target add wasm32-unknown-unknown
 python3 -m http.server --directory dist 8080
 ```
 
+Physics and the platformer example run on wasm. Build the game with
+`bash examples/platformer_game/web/build.sh` and serve that directory. Browser gamepads use
+standard mappings; click/activate the page and keep keyboard controls available. Survivor uses
+the left stick to move and South to toggle its debug overlay. Synthetic Chrome checks cover the
+adapter; physical controller compatibility needs a device test.
+
+The RPG pause menu offers interact rebinding and reset. Overrides use a separate versioned
+settings slot, survive restarts, and preserve unreadable saves while reporting the error.
+
+For fast grid-game projectiles, use `SpatialGrid::cast_segment` with reusable `SegmentScratch`.
+It returns the earliest contact against the current grid snapshot; use `cast_segment_filtered`
+when targets can disappear between queries. Moving-target relative motion is not included.
+
+The puzzle's fourth Tab-selected board uses `TiledLayer::from_json`: finite orthogonal square
+cells, one embedded tileset, plain integer layer data, no flips/offsets/compression. Atlas layout
+must match. `AnimationClipSet::from_aseprite_json` accepts array JSON with untrimmed, unrotated
+frames, forward named tags and uniform nonzero duration per tag. Input is capped at 8 MiB;
+expanded animation references at 65,536. Use names to resolve clips; the platformer overrides
+jump/land looping. Example fixtures and provenance live beside each game's assets.
+
 ## Documentation
 
 - The Korean HTML docs (`REFERENCE.html`, `ARCHITECTURE.html`, `STRUCTURE.html`, `DEPENDENCY_GRAPH.html`) were **deleted on 2026-08-20 and will not be rewritten** (decided 2026-09-05). They described the examples tree removed in v0.153.0 — 145 cargo targets, against the 8 this tree has now — so a rewrite would be a fresh pass rather than a revision, and a stale reference is worse than none. The replacements are English and live: [`src/lib.rs`](src/lib.rs) is the public API list, and [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md) is the "where is X?" table.

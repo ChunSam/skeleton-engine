@@ -1818,3 +1818,45 @@ fn particle_and_floating_text_frames_cost_bulk_buffers_only() {
         );
     }
 }
+
+#[test]
+fn segment_sweeps_reuse_warm_candidate_storage() {
+    let mut world = World::new();
+    let target = world.spawn();
+    world.add_component(target, Transform::default());
+    world.add_component(
+        target,
+        Collider::Aabb {
+            half_extents: Vec2::splat(11.0),
+        },
+    );
+    let mut grid = SpatialGrid::new(64.0);
+    grid.rebuild(&world);
+    let mut scratch = engine::SegmentScratch::default();
+    let from = Vec2::new(-23.0, 27.0);
+    let to = Vec2::new(23.0, 27.0);
+    for _ in 0..2 {
+        grid.cast_segment(from, to, 18.0, CollisionLayer::ALL, &mut scratch);
+    }
+    let mut hit = None;
+    let measured = measure(|| {
+        for _ in 0..48 {
+            hit = grid.cast_segment(from, to, 18.0, CollisionLayer::ALL, &mut scratch);
+        }
+    });
+    assert_eq!(hit.unwrap().entity, target);
+    assert_no_steady_state_allocation("48 warm segment sweeps", measured);
+    let cold = measure(|| {
+        grid.cast_segment(
+            from,
+            to,
+            18.0,
+            CollisionLayer::ALL,
+            &mut engine::SegmentScratch::default(),
+        );
+    });
+    assert!(
+        cold.0 > 0 && cold.1 > 0,
+        "cold scratch must allocate: {cold:?}"
+    );
+}

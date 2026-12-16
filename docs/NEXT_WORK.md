@@ -27,8 +27,8 @@ What went with them, because it was built on them:
 
 | Deleted | Consequence |
 |---|---|
-| 11 `<NAME>_SELFTEST` acceptance tests + `scripts/selftests.sh` | the 11 tests are gone; **the runner is back** (phase 0, 2026-08-19) and gates **5** rebuilt selftests — 35 checks, 7 per game (phases 1-5, 2026-08-19 → 2026-08-21) |
-| 16 `scripts/*_smoke.sh` (12 browser, 4 native) + the `wasm-smokes` CI job | the old scripts are gone; **the job is back** and now runs **4** `*_web_smoke.sh` — Web Audio, WebSockets, asset/socket failure paths, and RPG saves. Still no render smokes |
+| 11 `<NAME>_SELFTEST` acceptance tests + `scripts/selftests.sh` | the 11 tests are gone; **the runner is back** (phase 0, 2026-08-19) and gates **5** rebuilt selftests — 39 checks now (35 at the 2026-08-21 rebuild) |
+| 16 `scripts/*_smoke.sh` (12 browser, 4 native) + the `wasm-smokes` CI job | the old scripts are gone; **the job is back** and now runs **6** `*_web_smoke.sh` — Web Audio, WebSockets, asset/socket failure paths, RPG saves/controls, platformer physics and gamepads. Still no render smokes |
 | `scripts/build_wasm_examples.sh` + the CI step calling it | **back** (phase 4) — 5 of the 8 example targets build for wasm, 3 declared native-only |
 | `scripts/hot_reload_smoke.sh` + the `DATA_ANIM` / `DATA_PARTICLES` selftests | **covered again** — `RPG_QUEST_SELFTEST` check 6 rewrites a data table on disk and waits on wall clock for the running game to read 42. Animation and particle reload have no equivalent |
 
@@ -64,7 +64,7 @@ derived, never hardcoded — that this repo already paid for twice).
 
 **Phase progress — the rebuild is done bar the browser half.** Phases 0-1 landed 2026-08-19,
 phases 2-4 on 2026-08-20, and **phase 5's game landed 2026-08-21**: `netplay_game` +
-`netplay_server`, 7 selftest checks. The gate now runs **35 checks across 5 games**, plus two render
+`netplay_server`, 7 selftest checks. The gate now runs **39 checks across 5 games**, plus two render
 tests (docked-iris, nearest-light-cull) and `build_wasm_examples.sh`.
 
 ✅ **Phase 5b landed 2026-08-21 — the rebuild is closed.** The `wasm-smokes` job returned with
@@ -124,8 +124,8 @@ wasm", and no build gate can close it.
 `[[example]]` blocks, and a game that cannot build for wasm declares `NATIVE_ONLY` in its own
 source. That declaration is checked **both ways** — an undeclared failure fails, and a declaration
 on a game that *does* build also fails, because a stale claim hides the regression the script exists
-to catch. Currently **5 of 8 example targets build for wasm**; the three declared native-only are
-`platformer_game` (rapier2d has no wasm backend), `netplay_server` and `wasm_failpaths_echo_server`
+to catch. Currently **6 of 8 example targets build for wasm**; the two declared native-only are
+`netplay_server` and `wasm_failpaths_echo_server`
 (both TCP servers — tungstenite and `std::net` cannot be a browser tab, and that is not a limitation
 to lift). It
 runs in `verify.sh` **and** as a step in CI's existing `Build (WASM)` job, so `CLAUDE.md`'s claim
@@ -228,13 +228,14 @@ in the table below. The ECS efficiency and follow-up reviews, renderer review, U
 2026-08-28 editor review are closed; their sections retain the evidence rather than a work queue.
 The 2026-09-01 timing review records a lost list, not actionable items.
 
-**A 2D feature-gap plan is proposed, not started (2026-12-14)** —
-`plans/2026-12-14-2d-feature-gaps-plan.md`. Requested by the maintainer; eight candidates, led by
-physics on wasm, browser gamepads and persistent rebinding. Each starts with the measurement that
-could kill it, and its *Decisions for the maintainer* section is unanswered: no dependency or public
-API change is approved yet. ⚠️ The "rapier2d has no wasm backend" line above is contradicted by a
-standalone probe that **compiled** 0.22 for `wasm32-unknown-unknown`; running it in a browser is
-still untested, so item 1 owns correcting that prose.
+**2D feature-gap implementation — v0.173.0, local verification passed (2026-12-16).**
+`plans/2026-12-14-2d-feature-gaps-plan.md` tracks the scope and execution evidence. Physics on
+wasm, standard browser gamepads, RPG persistent controls, Tiled/Aseprite imports and swept grid
+hits are implemented. Separate review sessions found and prompted fixes for stale targets,
+stale browser verdicts, long-segment precision and unbounded animation expansion. Local integrated checks passed; CI and merge status are tracked in
+[PR #605](https://github.com/ChunSam/skeleton-engine/pull/605). Editor export roundtrips and physical gamepad behavior are not
+verified. General fixed scheduling is deferred after the current netplay accumulator passed
+partition probes; haptics waits for a supported Windows/Linux device.
 
 **The 2026-12-08 grouped review of the remaining `src/` is complete — every row is closed, accepted or pinned (v0.160.0–v0.172.0)** —
 `plans/2026-12-08-subsystem-review-plan.md`. Filed below, one section per group (fix-now /
@@ -1696,7 +1697,7 @@ Context for judging new work — not to-dos. Anything here that becomes actionab
   commit*. `ci.yml` and `docs/VERIFICATION.md` were right the whole time; only the file a reader
   actually opens was wrong. **When an experiment is reverted, grep for prose that described it** —
   the revert diff will not show you the comment three files away.
-- **All 4 `scripts/*_web_smoke.sh` run in CI, and the local-only tier is empty.** The old tree had
+- **All 6 `scripts/*_web_smoke.sh` run in CI, and the local-only tier is empty.** The old tree had
   16 smokes of which 5 (`centered_text`, `embedded_atlas`, `embedded_image`, `game_feel_web`,
   `hdr_web`) stayed local because they asserted byte sizes only — a green run proved nothing. All 16
   died on 2026-08-19; each current browser smoke self-verdicts, so the tier that existed to hold

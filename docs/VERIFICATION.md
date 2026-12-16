@@ -8,9 +8,10 @@ surprises you.
 > ⚠️ **The examples tree was deleted on 2026-08-19 and the acceptance layer was rebuilt over the
 > following two days — this banner described the gap and outlived it.** What is back: the
 > `<NAME>_SELFTEST` runner (`scripts/selftests.sh`, phase 0) driving **five** games,
-> `scripts/build_wasm_examples.sh` (phase 4), and the `wasm-smokes` CI job (phase 5b). **Four**
+> `scripts/build_wasm_examples.sh` (phase 4), and the `wasm-smokes` CI job (phase 5b). **Six**
 > browser smokes now self-verdict: `survivor_audio_web_smoke.sh`, `netplay_web_smoke.sh`,
-> `wasm_failpaths_web_smoke.sh` and `rpg_save_web_smoke.sh`. The deleted smoke inventory below is
+> `wasm_failpaths_web_smoke.sh`, `rpg_save_web_smoke.sh`, `platformer_physics_web_smoke.sh`
+> and `survivor_pad_web_smoke.sh`. The deleted smoke inventory below is
 > historical; a current script inventory is `rg --files scripts | rg '_web_smoke.sh$'`.
 >
 > Sections are marked **[gone]** or **[rebuilt]** accordingly. The **[gone]** ones are kept
@@ -399,13 +400,13 @@ whole of it: `scripts/build_wasm_examples.sh` covers the example targets, and ru
 `verify.sh` and as a step in CI's `Build (WASM)` job.
 
 Do **not** gate on `--target wasm32 --all-targets`. It fails on the native-only targets, correctly
-so: physics and sockets pull `rapier2d` and `tungstenite`, and some examples call native-only
+so: TCP sockets pull native `tungstenite`, and some examples call native-only
 *engine* APIs. `build_wasm_examples.sh` exists for that. Its list is **derived** from Cargo.toml's
 `[[example]]` blocks, and a target that cannot build for the web declares `NATIVE_ONLY` in its own
 source — ⚠️ **checked in both directions**, so an undeclared failure fails *and* a `NATIVE_ONLY`
 claim on a target that does build fails too. A stale claim would hide the regression the script
-exists to catch. Currently 5 of 8 targets build for wasm; `platformer_game` (rapier2d),
-`netplay_server` and `wasm_failpaths_echo_server` (both TCP servers) are the three declared
+exists to catch. Currently 6 of 8 targets build for wasm;
+`netplay_server` and `wasm_failpaths_echo_server` (both TCP servers) are the two declared
 native-only.
 
 **The consequence this closes:** an example could be broken for wasm indefinitely and the gate

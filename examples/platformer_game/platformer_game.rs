@@ -37,9 +37,7 @@
 //!   The player owns the SM (its states come from physics); the walker owns the blend tree (its clip
 //!   comes from one scalar, its speed).
 //!
-//! NATIVE_ONLY: rapier2d has no wasm backend, so this game has no web target
-//! `scripts/build_wasm_examples.sh` reads that line and skips it — and fails if it ever starts
-//! building for wasm, because a stale declaration hides the regression the script exists to catch.
+//! Browser entry: `web/index.html`.
 //!
 //! # assets/tiles.png
 //!
@@ -50,14 +48,14 @@
 //! fall), carried over from the deleted tree.
 
 use engine::{
-    AnimationClip, AnimationPlayer, AnimationStateMachine, AnimationSystem, App, AtlasSprite,
-    BlendEntry, BlendTree1D, BlendTreeSystem, BlendWeight, Camera, CharacterController, Collider,
+    AnimationPlayer, AnimationStateMachine, AnimationSystem, App, AtlasSprite, BlendEntry,
+    BlendTree1D, BlendTreeSystem, BlendWeight, Camera, CharacterController, Collider,
     CollisionGridSystem, CollisionLayer, Color, DrawText, Entity, Events, HitFlash, HitFlashSystem,
     InputAction, InputBuffer, InputScript, InputState, KeyCode, ParallaxLayer, ParallaxSystem,
     PhysicsBody, PhysicsSystem, PhysicsWorld, ShouldQuit, SolidTiles, Sprite, SpriteFlip,
     StateMachineSystem, System, SystemConfig, TextQueue, Tilemap, TilemapAtlas, TilemapAutotile,
     TilemapColliders, TilemapSystem, Transform, TransitionCond, TriggerZone, TriggerZoneSystem,
-    UvRect, WindowConfig, World, ZoneEvent, DEFAULT_COYOTE_SECS,
+    WindowConfig, World, ZoneEvent, DEFAULT_COYOTE_SECS,
 };
 use glam::Vec2;
 use rapier2d::na as nalgebra;
@@ -827,42 +825,21 @@ const CLIP_JUMP: usize = 2;
 const CLIP_FALL: usize = 3;
 const CLIP_LAND: usize = 4;
 
-fn row_frames(row: u32, count: u32) -> Vec<UvRect> {
-    (0..count)
-        .map(|c| UvRect::from_grid(c, row, 4, 4))
-        .collect()
-}
-
 fn player_clips() -> AnimationPlayer {
-    AnimationPlayer::new(vec![
-        AnimationClip {
-            frames: row_frames(0, 4),
-            fps: 4.0,
-            looping: true,
-        },
-        AnimationClip {
-            frames: row_frames(1, 4),
-            fps: 11.0,
-            looping: true,
-        },
-        AnimationClip {
-            frames: row_frames(2, 4),
-            fps: 9.0,
-            looping: false,
-        },
-        AnimationClip {
-            frames: row_frames(3, 4),
-            fps: 8.0,
-            looping: true,
-        },
-        // Landing squash: the tail of the fall sheet, played once. Its end is what returns the
-        // state machine to idle/run, via `TransitionCond::AnimationEnd`.
-        AnimationClip {
-            frames: row_frames(3, 2),
-            fps: 14.0,
-            looping: false,
-        },
-    ])
+    let set = engine::AnimationClipSet::from_aseprite_json(
+        include_bytes!("assets/player.json"),
+        [256, 256],
+    )
+    .expect("embedded player clips");
+    let clips = ["idle", "run", "jump", "fall", "land"]
+        .into_iter()
+        .map(|name| {
+            let mut clip = set.clips()[set.index(name).expect("named player clip")].clone();
+            clip.looping = !matches!(name, "jump" | "land");
+            clip
+        })
+        .collect();
+    AnimationPlayer::new(clips)
 }
 
 /// Every airborne return routes through `land`, so "did the player land" is a state the machine
@@ -1306,9 +1283,11 @@ fn build_app() -> App {
 // The engine reports trouble through `log`, which discards everything until a binary installs
 // a logger. Every game installs the same one; the module explains what that buys and what it
 // still does not cover in a browser.
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../shared/logging.rs"]
 mod logging;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() {
     logging::init();
     if std::env::var("PLATFORMER_GEN_ASSETS").is_ok() {
@@ -1427,7 +1406,70 @@ fn coyote_jump_granted(press_frame: u32) -> bool {
     session(&app).jumps_fired > 0
 }
 
+fn imported_clips_acceptance() {
+    let clips = player_clips();
+    assert_eq!(
+        clips.clips[CLIP_RUN].frames[0],
+        engine::UvRect::new(0.0, 0.25, 0.25, 0.25)
+    );
+    assert_eq!(clips.clips[CLIP_LAND].frames.len(), 2);
+    assert!(!clips.clips[CLIP_LAND].looping);
+    let mut world = World::new();
+    let entity = world.spawn();
+    world.add_component(entity, clips);
+    let mut animation = AnimationSystem::new();
+    animation.run(&mut world, 0.249);
+    assert_eq!(
+        world.get::<AnimationPlayer>(entity).unwrap().current_frame,
+        0
+    );
+    animation.run(&mut world, 0.002);
+    assert_eq!(
+        world.get::<AnimationPlayer>(entity).unwrap().current_frame,
+        1
+    );
+    world
+        .get_mut::<AnimationPlayer>(entity)
+        .unwrap()
+        .play(CLIP_LAND);
+    animation.run(&mut world, 0.070);
+    assert!(!world.get::<AnimationPlayer>(entity).unwrap().is_finished());
+    animation.run(&mut world, 0.002);
+    assert!(world.get::<AnimationPlayer>(entity).unwrap().is_finished());
+    let mut app = build_app();
+    app.set_input_script(InputScript::new([(
+        30,
+        InputAction::KeyPress(KeyCode::Space),
+    )]));
+    let mut trace = Vec::new();
+    for _ in 0..240 {
+        app.step_headless(DT);
+        let state = sm_state(&app);
+        if trace.last() != Some(&state) {
+            trace.push(state);
+        }
+    }
+    let mut remaining = trace.iter();
+    for expected in ["jump", "fall", "land", "idle"] {
+        assert!(
+            remaining.any(|state| state == expected),
+            "missing ordered {expected}: {trace:?}"
+        );
+    }
+}
+#[cfg(test)]
+mod import_acceptance_tests {
+    #[test]
+    fn imported_clips_reach_real_animation_system() {
+        super::imported_clips_acceptance();
+    }
+}
+
 fn self_test() -> i32 {
+    if std::panic::catch_unwind(imported_clips_acceptance).is_err() {
+        return 8;
+    }
+    println!("ok: imported clip names, UVs, duration boundary and AnimationEnd");
     // ── 1. Coyote time is the window it advertises, from both sides ────────────────────────────
     //
     // Only the success side is the check people write, and it passes on an engine with infinite
@@ -1784,6 +1826,7 @@ fn self_test() -> i32 {
 ///
 /// Deterministic: the speckle is a pure hash of the pixel coordinate, so re-running reproduces the
 /// committed PNG byte-for-byte.
+#[cfg(not(target_arch = "wasm32"))]
 fn generate_tileset(path: &str) {
     const CELL: u32 = 32;
     const RIM: u32 = 3;
@@ -1855,4 +1898,127 @@ mod tests {
         assert_eq!(carry, delta);
         assert!(riding, "still aboard after the carry");
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn run_platformer_game() {
+    build_app().run();
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn check_platformer_physics() -> i32 {
+    self_test()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct WebPhysicsCheck {
+    frame: u32,
+    base_y: f32,
+    min_y: f32,
+    colliders: usize,
+    landed: bool,
+    failed: bool,
+    finished: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl System for WebPhysicsCheck {
+    fn run(&mut self, world: &mut World, _dt: f32) {
+        if self.finished {
+            return;
+        }
+        let s = world.resource::<Session>().unwrap();
+        let player = s.player;
+        let map = s.map;
+        let open = s.door_open;
+        let pos = world.get::<Transform>(player).unwrap().position;
+        let grounded = world.get::<CharacterController>(player).unwrap().grounded;
+        let door_cells = cells_with('D');
+        let col = door_cells[0].1;
+        let left = col as f32 * TILE;
+        let count = world.get::<TilemapColliders>(map).unwrap().collider_count();
+        let mut error = None;
+        if self.frame == 20 {
+            self.base_y = pos.y;
+            self.min_y = pos.y;
+        }
+        if (21..180).contains(&self.frame) {
+            self.min_y = self.min_y.min(pos.y);
+            if self.frame > 60 && grounded {
+                self.landed = true;
+            }
+        }
+        if self.frame == 180 {
+            if self.base_y - self.min_y < 30.0 || !self.landed {
+                error = Some("jump/land did not complete");
+            }
+            self.colliders = count;
+            teleport(
+                world,
+                player,
+                standing_on(surface_row(col - 1), col - 1, PLAYER_HALF_PX.y),
+            );
+        }
+        if (181..270).contains(&self.frame) && pos.x + PLAYER_HALF_PX.x > left + 1.0 {
+            error = Some("closed door did not block");
+        }
+        if self.frame == 270 {
+            let (r, c) = find_cell('S').unwrap();
+            teleport(world, player, standing_on(r + 1, c, PLAYER_HALF_PX.y));
+        }
+        if self.frame == 300 {
+            if !open || self.colliders.saturating_sub(count) != door_cells.len() {
+                error = Some("switch did not remove door colliders");
+            }
+            teleport(
+                world,
+                player,
+                standing_on(surface_row(col - 1), col - 1, PLAYER_HALF_PX.y),
+            );
+        }
+        if self.frame > 300 && pos.x > left + TILE && !self.failed {
+            self.finished = true;
+            web_sys::window().unwrap().document().unwrap().set_title(
+                "PLATFORMER_PHYSICS_CHECK: PASS — jump, land, blocked door, switch and passage",
+            );
+        }
+        if self.frame == 480 && pos.x <= left + TILE {
+            error = Some("opened door still blocks passage");
+        }
+        if let Some(error) = error {
+            self.failed = true;
+            web_sys::window()
+                .unwrap()
+                .document()
+                .unwrap()
+                .set_title(&format!("PLATFORMER_PHYSICS_CHECK: FAIL — {error}"));
+        }
+        self.frame += 1;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn run_platformer_physics_check() {
+    let mut app = build_app();
+    app.set_input_script(InputScript::new([
+        (30, InputAction::KeyDown(KeyCode::Space)),
+        (31, InputAction::KeyUp(KeyCode::Space)),
+        (180, InputAction::KeyDown(KeyCode::ArrowRight)),
+        (270, InputAction::KeyUp(KeyCode::ArrowRight)),
+        (300, InputAction::KeyDown(KeyCode::ArrowRight)),
+    ]));
+    app.add_system_labeled(
+        WebPhysicsCheck::default(),
+        SystemConfig::new()
+            .label("web_physics_check")
+            .after(L_RULES),
+    );
+    app.run();
 }
